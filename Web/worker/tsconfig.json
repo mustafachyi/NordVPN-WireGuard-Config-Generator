@@ -4,7 +4,7 @@
     "module": "esnext",
     "moduleResolution": "bundler",
     "lib": ["esnext"],
-    "types": ["./worker-configuration.d.ts"],
+    "types": ["../frontend/.cloudflare/types/index.d.ts"],
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,

@@ -3,10 +3,10 @@ import {
   SERVER_SOURCE_MAX_BYTES,
   UPSTREAM_TIMEOUT_MS,
 } from "../constants";
-import { serverPayloadSchema } from "../validation/schemas";
+import { validateCatalog } from "../../../shared/catalog";
 import {
   fetchWithTimeout,
-  readResponseText,
+  readResponseBytes,
 } from "./http";
 
 interface ServerCacheMetadata {
@@ -15,38 +15,50 @@ interface ServerCacheMetadata {
   version?: string;
 }
 
-export interface ServerCacheState {
+interface CachedCatalog {
   etag: string;
   sourceEtag: string | null;
-  json: string;
+  body: ReadableStream;
 }
 
-export async function getServerCache(env: Env): Promise<ServerCacheState | null> {
-  const result = await env.NORDGEN_KV.getWithMetadata<ServerCacheMetadata>(SERVER_CACHE_KEY);
-  if (!result.value) {
-    return null;
-  }
+export interface ServerCacheState {
+  etag: string;
+  body: ReadableStream | Uint8Array;
+}
 
-  const etag = normalizeEtag(result.metadata?.etag ?? result.metadata?.version);
+async function readCatalog(env: Env): Promise<CachedCatalog | null> {
+  const { value, metadata } = await env.NORDGEN_KV.getWithMetadata<ServerCacheMetadata>(
+    SERVER_CACHE_KEY,
+    "stream",
+  );
+  if (!value) return null;
+
+  const etag = normalizeEtag(metadata?.etag ?? metadata?.version);
   if (!etag) {
+    await value.cancel();
     return null;
   }
 
-  return {
-    etag,
-    sourceEtag: normalizeEtag(result.metadata?.sourceEtag),
-    json: result.value,
-  };
+  return { etag, sourceEtag: normalizeEtag(metadata?.sourceEtag), body: value };
 }
 
-export async function refreshServerCache(
-  env: Env,
-  currentState?: ServerCacheState | null,
-): Promise<ServerCacheState> {
-  const previousState = currentState === undefined
-    ? await getServerCache(env)
-    : currentState;
+export async function getServerCache(env: Env): Promise<ServerCacheState> {
+  const state = await readCatalog(env) ?? await fetchCatalog(env, null, "read");
+  if (!state) throw new Error("Server source returned 304 without a cached catalog");
+  return state;
+}
 
+export async function refreshServerCache(env: Env): Promise<void> {
+  const previous = await readCatalog(env);
+  await previous?.body.cancel();
+  await fetchCatalog(env, previous, "refresh");
+}
+
+async function fetchCatalog(
+  env: Env,
+  previousState: CachedCatalog | null,
+  operation: "read" | "refresh",
+): Promise<ServerCacheState | null> {
   const headers = new Headers({
     Accept: "application/json",
   });
@@ -59,36 +71,38 @@ export async function refreshServerCache(
     env.SERVER_SOURCE_URL,
     { headers },
     UPSTREAM_TIMEOUT_MS,
-    async (response): Promise<ServerCacheState> => {
+    async (response) => {
       if (response.status === 304) {
         if (previousState) {
-          return previousState;
+          return null;
         }
         throw new Error("Server source returned 304 without a cached catalog");
       }
 
-      if (!response.ok) {
+      if (response.status !== 200) {
         await response.body?.cancel();
         throw new Error(`Server source returned HTTP ${response.status}`);
       }
 
-      const json = await readResponseText(response, SERVER_SOURCE_MAX_BYTES);
-      validateServerPayload(json);
+      const body = await readResponseBytes(response, SERVER_SOURCE_MAX_BYTES);
+      const json = new TextDecoder("utf-8", { fatal: true }).decode(body);
+      validateCatalog(JSON.parse(json));
 
       return {
-        etag: await createContentEtag(json),
+        etag: await createContentEtag(body),
         sourceEtag: normalizeEtag(response.headers.get("etag")),
-        json,
+        body,
       };
     },
   );
 
+  if (!state) return null;
   if (
     previousState
     && previousState.etag === state.etag
     && previousState.sourceEtag === state.sourceEtag
   ) {
-    return previousState;
+    return state;
   }
 
   const metadata: ServerCacheMetadata = {
@@ -98,30 +112,20 @@ export async function refreshServerCache(
     metadata.sourceEtag = state.sourceEtag;
   }
 
-  await env.NORDGEN_KV.put(SERVER_CACHE_KEY, state.json, { metadata });
+  try {
+    await env.NORDGEN_KV.put(SERVER_CACHE_KEY, state.body, { metadata });
+  } catch (error) {
+    if (operation === "refresh") throw error;
+    console.error({
+      event: "catalog_cache_write_failed",
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
   return state;
 }
 
-function validateServerPayload(json: string): void {
-  let value: unknown;
-
-  try {
-    value = JSON.parse(json);
-  } catch {
-    throw new Error("Server source returned invalid JSON");
-  }
-
-  const result = serverPayloadSchema.safeParse(value);
-  if (!result.success) {
-    throw new Error("Server source returned an invalid payload");
-  }
-}
-
-async function createContentEtag(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(value),
-  );
+async function createContentEtag(value: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", value);
   const token = btoa(
     String.fromCharCode(...new Uint8Array(digest)),
   )
@@ -133,7 +137,7 @@ async function createContentEtag(value: string): Promise<string> {
 }
 
 function normalizeEtag(value: string | null | undefined): string | null {
-  if (!value) {
+  if (typeof value !== "string" || /[\x00-\x1f\x7f]/.test(value)) {
     return null;
   }
 

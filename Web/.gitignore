@@ -1,11 +1,12 @@
 node_modules
 bun.lockb
 dist
+.cloudflare
 .wrangler
+worker-configuration.d.ts
 .dev.vars
 .dev.vars.*
 !.dev.vars.example
 .env
 .env.*
 !.env.example
-worker-configuration.d.ts

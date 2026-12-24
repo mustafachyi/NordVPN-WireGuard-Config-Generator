@@ -24,7 +24,8 @@ A scheduled task refreshes the catalogue every five minutes.
 
 Requests under `/api/` are passed to the Hono application.
 
-Other requests are served through the `ASSETS` binding.
+Matching static assets are served directly. The Worker forwards other
+non-API requests to the `ASSETS` binding.
 
 The API contains three routes:
 
@@ -39,7 +40,9 @@ Detailed request and response formats are documented in
 
 ## Cloudflare Bindings
 
-`worker/wrangler.jsonc` defines the following bindings and variables:
+All commands and file paths below are relative to the `Web` directory.
+
+`frontend/cloudflare.config.ts` defines the following bindings and variables:
 
 | Name                      | Purpose                                           |
 | ------------------------- | ------------------------------------------------- |
@@ -74,8 +77,9 @@ rate-limit policies in the Cloudflare account.
 
 ## Prerequisites
 
-- Bun 1.4.4
-- A Cloudflare account for production deployment
+- Bun 1.5.0
+- Node.js 22.19.0 or later
+- A Cloudflare account and an authenticated CLI for production deployment
 - A Workers KV namespace
 - Two Workers Rate Limiting bindings
 - A compatible server-catalogue source
@@ -83,15 +87,13 @@ rate-limit policies in the Cloudflare account.
 
 ## Local Setup
 
-Run all commands in this section from the `Web` directory.
-
 Install dependencies:
 
 ```cmd
 bun install
 ```
 
-Create `worker/.dev.vars` from `worker/.dev.vars.example`.
+Create `frontend/.dev.vars` from `frontend/.dev.vars.example`.
 
 The local file must contain:
 
@@ -99,7 +101,7 @@ The local file must contain:
 SYNC_TOKEN=replace-with-a-random-secret
 ```
 
-Do not commit `worker/.dev.vars`.
+Do not commit `frontend/.dev.vars`.
 
 Start the frontend and Worker development environment:
 
@@ -113,7 +115,7 @@ configuration.
 ## Verification
 
 Run regression tests, generate the Worker binding types, run TypeScript checking,
-and build the frontend:
+and build the frontend and Worker:
 
 ```cmd
 bun run check
@@ -129,15 +131,15 @@ bun audit
 
 ```text
 bun test
-wrangler types
+cf workers types
 TypeScript type checking
 Vite production build
 ```
 
 It does not run `bun audit`.
 
-After changing rate-limit bindings, the generated
-`worker/worker-configuration.d.ts` must include both:
+After changing rate-limit bindings, the `Env` type inferred through
+`frontend/.cloudflare/types/index.d.ts` must include both:
 
 ```text
 API_RATE_LIMITER
@@ -148,18 +150,22 @@ The generated file is ignored by Git.
 
 ## Production Secret
 
-Create the synchronization secret before deployment:
+For the first deployment, set `SYNC_TOKEN` in `frontend/.env.deploy`.
+Do not commit this file.
+
+Run both commands from the `Web` directory:
 
 ```cmd
-bunx wrangler secret put SYNC_TOKEN --config worker\wrangler.jsonc
+bun run check
+bun run --cwd frontend cf deploy --prebuilt --secrets-file .env.deploy
 ```
 
 The secret value is stored by Cloudflare and is not written into
-`wrangler.jsonc`.
+`cloudflare.config.ts`.
 
 ## Deployment
 
-Deploy from the `Web` directory:
+For subsequent deployments, run from the `Web` directory:
 
 ```cmd
 bun run deploy
@@ -170,7 +176,7 @@ The deployment script:
 1. Runs regression tests.
 2. Generates Worker binding types.
 3. Runs TypeScript checking.
-4. Builds the frontend.
+4. Builds the frontend and Worker.
 5. Uploads the static assets.
 6. Deploys the Worker.
 
@@ -192,7 +198,8 @@ A `304 Not Modified` source response keeps the current catalogue.
 A changed response is validated before KV is updated.
 
 A failed scheduled refresh is logged and does not delete the existing KV
-value.
+value. If a cold request retrieves a valid catalogue but the KV write fails,
+the Worker logs the failure and returns the catalogue.
 
 KV does not currently store or enforce a maximum catalogue age. This preserves
 availability during extended source failures, but it also permits an older

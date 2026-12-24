@@ -28,10 +28,9 @@ const downloadBatch = async () => {
 
   downloadLoading.value = true
   notifications.show('Preparing archive...', 'success')
-  await new Promise(resolve => setTimeout(resolve, 50))
 
   try {
-    config.downloadBatch(servers.filteredServers.value, {
+    await config.downloadBatch(servers.filteredServers.value, {
       group: servers.selectedGroupName.value,
       country: servers.selectedCountry.value,
       city: servers.selectedCity.value,

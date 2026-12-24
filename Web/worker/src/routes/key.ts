@@ -49,6 +49,7 @@ keyRoute.post(
       return await fetchWithTimeout(
         context.env.NORDVPN_CREDENTIALS_URL,
         {
+          redirect: "manual",
           headers: {
             Accept: "application/json",
             Authorization: `Bearer token:${body.token}`,
@@ -84,11 +85,8 @@ keyRoute.post(
           return context.json({ key: result.data.nordlynx_private_key }, 200);
         },
       );
-    } catch (error) {
-      console.error({
-        event: "credential_request_failed",
-        error: error instanceof Error ? error.message : String(error),
-      });
+    } catch {
+      console.error({ event: "credential_request_failed" });
       return context.json({ error: "Upstream unavailable" }, 503);
     }
   },

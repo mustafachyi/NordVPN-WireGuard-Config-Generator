@@ -23,10 +23,10 @@ for (let index = 0; index < CRC_TABLE.length; index++) {
   CRC_TABLE[index] = remainder >>> 0
 }
 
-function computeCRC32(data) {
+function computeCRC32(data, start, end) {
   let crc = MAX_UINT32
 
-  for (let index = 0; index < data.length; index++) {
+  for (let index = start; index < end; index++) {
     crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ data[index]) & 0xff]
   }
 
@@ -43,9 +43,16 @@ export function createZipArchive(entries) {
   }
 
   const encoder = new TextEncoder()
+  const prepare = value => typeof value === 'string' && /[^\x00-\x7f]/.test(value)
+    ? encoder.encode(value)
+    : value
+
   const entryNames = new Set()
+  let localHeaderOffset = 0
+  let centralDirectorySize = 0
   const metadata = entries.map(entry => {
-    if (!entry || typeof entry.name !== 'string' || !(entry.data instanceof Uint8Array)) {
+    if (!entry || typeof entry.name !== 'string'
+      || !(typeof entry.data === 'string' || entry.data instanceof Uint8Array)) {
       throw new Error('Invalid archive entry')
     }
 
@@ -55,35 +62,22 @@ export function createZipArchive(entries) {
 
     entryNames.add(entry.name)
 
-    const nameBytes = encoder.encode(entry.name)
-    if (nameBytes.length === 0 || nameBytes.length > MAX_UINT16) {
+    const name = prepare(entry.name)
+    if (name.length === 0 || name.length > MAX_UINT16) {
       throw new Error('Invalid archive entry name')
     }
 
-    if (entry.data.length > MAX_UINT32) {
+    const data = prepare(entry.data)
+    if (data.length > MAX_UINT32) {
       throw new Error('Archive entry is too large')
     }
 
-    return {
-      nameBytes,
-      crc: computeCRC32(entry.data),
-      size: entry.data.length,
-    }
+    const offset = localHeaderOffset
+    localHeaderOffset += LOCAL_HEADER_SIZE + name.length + data.length
+    centralDirectorySize += CENTRAL_HEADER_SIZE + name.length
+
+    return { name, data, offset, crc: 0 }
   })
-
-  let localHeaderOffset = 0
-  let centralDirectorySize = 0
-  const offsets = []
-
-  for (const meta of metadata) {
-    offsets.push(localHeaderOffset)
-    localHeaderOffset += LOCAL_HEADER_SIZE + meta.nameBytes.length + meta.size
-    centralDirectorySize += CENTRAL_HEADER_SIZE + meta.nameBytes.length
-
-    if (localHeaderOffset > MAX_UINT32 || centralDirectorySize > MAX_UINT32) {
-      throw new Error('Archive exceeds ZIP32 limits')
-    }
-  }
 
   const totalSize = localHeaderOffset + centralDirectorySize + END_RECORD_SIZE
   if (totalSize > MAX_UINT32) {
@@ -105,32 +99,35 @@ export function createZipArchive(entries) {
   }
 
   const writeBytes = value => {
-    buffer.set(value, cursor)
+    if (typeof value === 'string') {
+      encoder.encodeInto(value, buffer.subarray(cursor))
+    } else {
+      buffer.set(value, cursor)
+    }
     cursor += value.length
   }
 
-  for (let index = 0; index < entries.length; index++) {
-    const entry = entries[index]
-    const meta = metadata[index]
-
+  for (const meta of metadata) {
     writeUint32(LOCAL_HEADER_SIGNATURE)
     writeUint16(ZIP_VERSION)
     writeUint16(UTF8_FLAG)
     writeUint16(STORE_METHOD)
     writeUint16(DOS_TIME)
     writeUint16(DOS_DATE)
-    writeUint32(meta.crc)
-    writeUint32(meta.size)
-    writeUint32(meta.size)
-    writeUint16(meta.nameBytes.length)
+    const crcOffset = cursor
+    writeUint32(0)
+    writeUint32(meta.data.length)
+    writeUint32(meta.data.length)
+    writeUint16(meta.name.length)
     writeUint16(0)
-    writeBytes(meta.nameBytes)
-    writeBytes(entry.data)
+    writeBytes(meta.name)
+    const dataStart = cursor
+    writeBytes(meta.data)
+    meta.crc = computeCRC32(buffer, dataStart, cursor)
+    view.setUint32(crcOffset, meta.crc, true)
   }
 
-  for (let index = 0; index < entries.length; index++) {
-    const meta = metadata[index]
-
+  for (const meta of metadata) {
     writeUint32(CENTRAL_HEADER_SIGNATURE)
     writeUint16(ZIP_VERSION)
     writeUint16(ZIP_VERSION)
@@ -139,16 +136,18 @@ export function createZipArchive(entries) {
     writeUint16(DOS_TIME)
     writeUint16(DOS_DATE)
     writeUint32(meta.crc)
-    writeUint32(meta.size)
-    writeUint32(meta.size)
-    writeUint16(meta.nameBytes.length)
+    writeUint32(meta.data.length)
+    writeUint32(meta.data.length)
+    writeUint16(meta.name.length)
     writeUint16(0)
     writeUint16(0)
     writeUint16(0)
     writeUint16(0)
     writeUint32(0)
-    writeUint32(offsets[index])
-    writeBytes(meta.nameBytes)
+    writeUint32(meta.offset)
+    const nameOffset = meta.offset + LOCAL_HEADER_SIZE
+    buffer.copyWithin(cursor, nameOffset, nameOffset + meta.name.length)
+    cursor += meta.name.length
   }
 
   writeUint32(END_RECORD_SIGNATURE)

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { Validators } from '@/utils/utils'
 import { useConfig } from '@/composables/useConfig'
 import { useUI } from '@/composables/useUI'
@@ -10,25 +10,8 @@ const config = useConfig()
 const ui = useUI()
 const notifications = useToast()
 
-const localConfig = ref({})
-const errors = ref({ privateKey: '', dns: '', keepalive: '' })
+const localConfig = ref({ ...config.settings.value, privateKey: config.privateKey.value })
 const showKey = ref(false)
-
-const reset = () => {
-  localConfig.value = {
-    privateKey: config.privateKey.value,
-    dns: config.settings.value.dns,
-    endpoint: config.settings.value.endpoint,
-    keepalive: config.settings.value.keepalive,
-  }
-  errors.value = { privateKey: '', dns: '', keepalive: '' }
-}
-
-watch(
-  () => [config.privateKey.value, config.settings.value],
-  reset,
-  { immediate: true, deep: true },
-)
 
 const hasChanges = computed(() =>
   localConfig.value.privateKey !== config.privateKey.value
@@ -37,23 +20,16 @@ const hasChanges = computed(() =>
   || Number(localConfig.value.keepalive) !== config.settings.value.keepalive
 )
 
-const isValid = computed(() => !Object.values(errors.value).some(Boolean))
-
-const validate = (field, value) => {
-  if (field === 'privateKey') {
-    errors.value.privateKey = Validators.Key.valid(value) ? '' : Validators.Key.err
-  } else if (field === 'dns') {
-    errors.value.dns = Validators.DNS.valid(value) ? '' : Validators.DNS.err
-  } else if (field === 'keepalive') {
-    errors.value.keepalive = Validators.Keepalive.valid(value)
-      ? ''
-      : Validators.Keepalive.err
-  }
-}
-
-watch(() => localConfig.value.privateKey, value => validate('privateKey', value))
-watch(() => localConfig.value.dns, value => validate('dns', value))
-watch(() => localConfig.value.keepalive, value => validate('keepalive', value))
+const privateKeyError = computed(() =>
+  Validators.Key.valid(localConfig.value.privateKey) ? '' : Validators.Key.err
+)
+const dnsError = computed(() =>
+  Validators.DNS.valid(localConfig.value.dns) ? '' : Validators.DNS.err
+)
+const keepaliveError = computed(() =>
+  Validators.Keepalive.valid(localConfig.value.keepalive) ? '' : Validators.Keepalive.err
+)
+const isValid = computed(() => !privateKeyError.value && !dnsError.value && !keepaliveError.value)
 
 const apply = () => {
   try {
@@ -66,13 +42,7 @@ const apply = () => {
 }
 
 const defaults = () => {
-  localConfig.value = {
-    privateKey: '',
-    dns: config.defaults.dns,
-    endpoint: config.defaults.endpoint,
-    keepalive: config.defaults.keepalive,
-  }
-  errors.value = { privateKey: '', dns: '', keepalive: '' }
+  localConfig.value = { ...config.defaults, privateKey: '' }
 }
 
 const cancel = () => {
@@ -116,7 +86,7 @@ const cancel = () => {
               autocomplete="off"
               placeholder="Enter key"
               class="w-full h-9 bg-app-bg border rounded px-3 pr-10 text-sm focus:border-app-accent focus:ring-1 focus:ring-app-accent transition-colors placeholder:text-nord-button-secondary"
-              :class="errors.privateKey
+              :class="privateKeyError
                 ? 'border-nord-text-error'
                 : 'border-nord-button-secondary'"
             >
@@ -131,10 +101,10 @@ const cancel = () => {
           </div>
 
           <p
-            v-if="errors.privateKey"
+            v-if="privateKeyError"
             class="text-xs text-nord-text-error mt-1"
           >
-            {{ errors.privateKey }}
+            {{ privateKeyError }}
           </p>
         </div>
 
@@ -151,12 +121,12 @@ const cancel = () => {
             type="text"
             :placeholder="config.defaults.dns"
             class="w-full h-9 bg-app-bg border rounded px-3 text-sm focus:border-app-accent focus:ring-1 focus:ring-app-accent transition-colors placeholder:text-nord-button-secondary"
-            :class="errors.dns
+            :class="dnsError
               ? 'border-nord-text-error'
               : 'border-nord-button-secondary'"
           >
-          <p v-if="errors.dns" class="text-xs text-nord-text-error mt-1">
-            {{ errors.dns }}
+          <p v-if="dnsError" class="text-xs text-nord-text-error mt-1">
+            {{ dnsError }}
           </p>
         </div>
 
@@ -200,12 +170,12 @@ const cancel = () => {
             :max="Validators.Keepalive.max"
             :placeholder="String(config.defaults.keepalive)"
             class="w-full h-9 bg-app-bg border rounded px-3 text-sm focus:border-app-accent focus:ring-1 focus:ring-app-accent transition-colors placeholder:text-nord-button-secondary"
-            :class="errors.keepalive
+            :class="keepaliveError
               ? 'border-nord-text-error'
               : 'border-nord-button-secondary'"
           >
-          <p v-if="errors.keepalive" class="text-xs text-nord-text-error mt-1">
-            {{ errors.keepalive }}
+          <p v-if="keepaliveError" class="text-xs text-nord-text-error mt-1">
+            {{ keepaliveError }}
           </p>
         </div>
       </div>

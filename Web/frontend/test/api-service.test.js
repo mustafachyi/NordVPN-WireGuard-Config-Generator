@@ -103,3 +103,13 @@ test('malformed response bodies propagate errors and release the timer', async (
   await expect(result).rejects.toBeInstanceOf(SyntaxError)
   expect(request.cleared).toBe(true)
 })
+
+test('the first abort reason survives simultaneous cancellation and timeout', async () => {
+  const request = createRequest()
+  const controller = new AbortController()
+  const result = api.genKey('0'.repeat(64), controller.signal)
+  await Promise.resolve()
+  controller.abort()
+  request.expire()
+  await expect(result).rejects.toThrow('Request cancelled')
+})

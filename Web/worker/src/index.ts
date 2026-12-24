@@ -13,6 +13,7 @@ export default {
         event: "scheduled_catalog_refresh_failed",
         error: error instanceof Error ? error.message : String(error),
       });
+      throw error;
     }
   },
 

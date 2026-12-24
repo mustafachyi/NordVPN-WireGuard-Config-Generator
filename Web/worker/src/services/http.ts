@@ -22,6 +22,13 @@ export async function readResponseText(
   response: Response,
   maxBytes: number,
 ): Promise<string> {
+  return new TextDecoder().decode(await readResponseBytes(response, maxBytes));
+}
+
+export async function readResponseBytes(
+  response: Response,
+  maxBytes: number,
+): Promise<Uint8Array> {
   const contentLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     await response.body?.cancel();
@@ -29,7 +36,7 @@ export async function readResponseText(
   }
 
   if (!response.body) {
-    return "";
+    return new Uint8Array(0);
   }
 
   const reader = response.body.getReader();
@@ -55,6 +62,8 @@ export async function readResponseText(
     reader.releaseLock();
   }
 
+  if (chunks.length === 1) return chunks[0];
+
   const body = new Uint8Array(totalBytes);
   let offset = 0;
 
@@ -63,7 +72,7 @@ export async function readResponseText(
     offset += chunk.byteLength;
   }
 
-  return new TextDecoder().decode(body);
+  return body;
 }
 
 export function matchesIfNoneMatch(value: string | undefined, etag: string): boolean {
@@ -71,11 +80,14 @@ export function matchesIfNoneMatch(value: string | undefined, etag: string): boo
     return false;
   }
 
-  const normalizedTarget = removeWeakPrefix(etag);
-  return value
-    .split(",")
-    .map((candidate) => candidate.trim())
-    .some((candidate) => candidate === "*" || removeWeakPrefix(candidate) === normalizedTarget);
+  const list = value.trim();
+  if (list === "*" || list === etag) return true;
+
+  const target = removeWeakPrefix(etag);
+  for (const match of list.matchAll(/(?:^|,)\s*(?:W\/)?("[^"]*")\s*(?=,|$)/g)) {
+    if (match[1] === target) return true;
+  }
+  return false;
 }
 
 export function getBearerToken(value: string | undefined): string | null {

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useServers } from '@/composables/useServers'
 import { useConfig } from '@/composables/useConfig'
 import { useUI } from '@/composables/useUI'
@@ -60,49 +60,28 @@ const showQr = server => {
     ))
 }
 
-const observeSentinel = async () => {
-  await nextTick()
+const observeSentinel = () => {
   observer?.disconnect()
-
-  if (sentinel.value) {
+  if (
+    sentinel.value && !servers.loading.value
+    && servers.visibleServers.value.length < servers.serverCount.value
+  ) {
     observer?.observe(sentinel.value)
-  }
-}
-
-const loadMore = async () => {
-  const visibleCount = servers.visibleServers.value.length
-  servers.loadMore()
-
-  if (servers.visibleServers.value.length > visibleCount) {
-    await observeSentinel()
   }
 }
 
 onMounted(() => {
   observer = new IntersectionObserver(entries => {
-    if (entries[0]?.isIntersecting) {
-      void loadMore()
-    }
+    if (entries.at(-1)?.isIntersecting) servers.loadMore()
   }, { rootMargin: '200px' })
-
-  void observeSentinel()
+  observeSentinel()
 })
 
 onBeforeUnmount(() => {
   observer?.disconnect()
 })
 
-watch(
-  [
-    servers.selectedGroup,
-    servers.selectedCountry,
-    servers.selectedCity,
-    servers.sortField,
-    servers.sortOrder,
-    servers.loading,
-  ],
-  observeSentinel,
-)
+watch([servers.visibleServers, servers.loading], observeSentinel, { flush: 'post' })
 </script>
 
 <template>
@@ -114,7 +93,7 @@ watch(
     >
       <ServerCard
         v-for="server in servers.visibleServers.value"
-        :key="server.fileName"
+        :key="server.id"
         v-memo="[server]"
         :server="server"
         @download="download(server)"

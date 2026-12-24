@@ -2,14 +2,11 @@
   "name": "nordgen",
   "private": true,
   "type": "module",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "workspaces": [
     "worker",
     "frontend"
   ],
-  "overrides": {
-    "undici": "7.30.1"
-  },
   "scripts": {
     "dev": "bun run --cwd frontend dev",
     "build": "bun run --cwd frontend build",

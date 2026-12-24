@@ -3,16 +3,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "types": "wrangler types",
+    "types": "bun run --cwd ../frontend types",
     "type-check": "bun run types && tsc --project tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@hono/zod-validator": "0.9.1",
-    "hono": "4.13.13",
+    "@hono/zod-validator": "0.9.2",
+    "hono": "5.0.5",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "typescript": "7.0.2",
-    "wrangler": "4.152.0"
+    "typescript": "7.1.2"
   }
 }

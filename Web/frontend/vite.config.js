@@ -8,9 +8,7 @@ export default defineConfig({
   plugins: [
     vue(),
     tailwindcss(),
-    cloudflare({
-      configPath: fileURLToPath(new URL('../worker/wrangler.jsonc', import.meta.url)),
-    }),
+    cloudflare(),
   ],
   resolve: {
     alias: {

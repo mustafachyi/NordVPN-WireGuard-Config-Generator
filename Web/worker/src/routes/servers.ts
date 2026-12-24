@@ -5,7 +5,6 @@ import { apiRateLimit } from "../middleware/rate-limit";
 import { matchesIfNoneMatch } from "../services/http";
 import {
   getServerCache,
-  refreshServerCache,
   type ServerCacheState,
 } from "../services/server-cache";
 
@@ -30,8 +29,7 @@ serversRoute.get(
     let state: ServerCacheState;
 
     try {
-      state = await getServerCache(context.env)
-        ?? await refreshServerCache(context.env, null);
+      state = await getServerCache(context.env);
     } catch (error) {
       console.error({
         event: "server_cache_unavailable",
@@ -41,28 +39,19 @@ serversRoute.get(
     }
 
     const headers = createCatalogHeaders(state.etag);
-    if (matchesIfNoneMatch(context.req.header("if-none-match"), state.etag)) {
-      return new Response(null, {
-        status: 304,
-        headers,
-      });
+    const unchanged = matchesIfNoneMatch(context.req.header("if-none-match"), state.etag);
+    if (unchanged || context.req.method === "HEAD") {
+      if (state.body instanceof ReadableStream) await state.body.cancel();
+      return new Response(null, { status: unchanged ? 304 : 200, headers });
     }
 
-    return new Response(state.json, {
-      status: 200,
-      headers,
-    });
+    return new Response(state.body, { headers });
   },
 );
 
 function createCatalogHeaders(etag: string): Headers {
   return new Headers({
-    "Cache-Control": [
-      "public",
-      `max-age=${SERVER_CACHE_MAX_AGE_SECONDS}`,
-      "stale-while-revalidate=60",
-      "stale-if-error=86400",
-    ].join(", "),
+    "Cache-Control": `public, max-age=${SERVER_CACHE_MAX_AGE_SECONDS}, stale-while-revalidate=60, stale-if-error=86400`,
     "Content-Type": "application/json; charset=utf-8",
     ETag: etag,
     "X-Content-Type-Options": "nosniff",

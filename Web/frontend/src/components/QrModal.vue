@@ -1,21 +1,25 @@
 <script setup>
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useUI } from '@/composables/useUI'
 import Icon from '@/components/Icon.vue'
 
 const ui = useUI()
+const dialog = ref(null)
+
+onMounted(() => dialog.value.showModal())
+onBeforeUnmount(() => dialog.value.close())
 </script>
 
 <template>
-  <div
-    class="fixed inset-0 z-100 flex items-center justify-center p-4"
-    role="dialog"
-    aria-modal="true"
+  <dialog
+    ref="dialog"
+    class="fixed inset-0 m-auto w-full max-w-sm overflow-visible bg-transparent backdrop:bg-nord-bg-overlay"
+    @cancel.prevent="ui.closeQr"
     aria-labelledby="qr-title"
     @click="ui.closeQr"
   >
-    <div class="fixed inset-0 bg-nord-bg-overlay" />
     <div
-      class="relative bg-app-bg rounded-lg border border-app-border overflow-hidden max-w-sm w-full"
+      class="relative bg-app-bg rounded-lg border border-app-border overflow-hidden mx-4 sm:mx-0"
       @click.stop
     >
       <div class="bg-nord-bg-overlay-light px-3 py-1.5 text-xs font-medium border-b border-app-border flex items-center justify-between text-nord-text-primary">
@@ -38,5 +42,5 @@ const ui = useUI()
         >
       </div>
     </div>
-  </div>
+  </dialog>
 </template>

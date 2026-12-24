@@ -34,7 +34,7 @@ X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 ```
 
-Unknown API paths return:
+General API errors:
 
 | Status                      | Meaning                             |
 | --------------------------- | ----------------------------------- |
@@ -77,13 +77,15 @@ headers. The rate limiter therefore remains an independent protection.
 GET /api/servers
 ```
 
-A bodyless request is also supported:
+To request only the response headers:
 
 ```http
 HEAD /api/servers
 ```
 
 Query parameters are not supported.
+
+`OPTIONS /api/servers` returns `204 No Content` for CORS preflight requests.
 
 ### Conditional Requests
 
@@ -134,11 +136,7 @@ Each city begins with:
 The packed values contain server identifiers, load values, IPv4 deltas,
 public-key references, group masks, and optional exceptions.
 
-The reference decoder is:
-
-```text
-frontend/src/composables/useServers.js
-```
+The reference decoder is in [`Web/shared/catalog.ts`](../shared/catalog.ts).
 
 ### Responses
 
@@ -221,8 +219,8 @@ The returned value must represent exactly 32 decoded bytes.
 | `429 Too Many Requests`   | Rate limit exceeded                                        |
 | `503 Service Unavailable` | The upstream request failed or returned an invalid response |
 
-The access token and returned key are not intentionally stored by application
-code.
+The browser keeps the access token and returned key in memory. Neither value
+is saved to local storage.
 
 ## Manual Synchronization
 
@@ -265,7 +263,7 @@ Two independent Cloudflare rate-limit bindings are used:
 
 | Route                               | Limit                  | Binding              |
 | ----------------------------------- | ---------------------- | -------------------- |
-| `/api/servers` requests reaching the Worker | 100 per 60 seconds | `API_RATE_LIMITER`   |
+| `/api/servers` `GET` and `HEAD` requests | 100 per 60 seconds | `API_RATE_LIMITER`   |
 | `/api/key` `POST` requests          | 10 per 60 seconds      | `KEY_RATE_LIMITER`   |
 
 Each binding uses a separate namespace.
@@ -314,5 +312,7 @@ Before a source response is stored, the Worker checks that it:
 - Contains a public-key collection in the expected format.
 - Contains a country array.
 - Uses the required country and city tuple structure.
+- Contains valid packed records, key references, and exceptions.
+- Contains no more than 16,384 servers.
 
-The browser applies additional validation while decoding individual records.
+The browser applies the same validation while decoding individual records.

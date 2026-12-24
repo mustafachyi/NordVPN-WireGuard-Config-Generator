@@ -1,6 +1,9 @@
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
 dist
 node_modules
 nordvpn_configs_*/

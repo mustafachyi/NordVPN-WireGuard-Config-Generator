@@ -36,6 +36,7 @@ const submit = async () => {
 
   try {
     const { key } = await api.genKey(token.value, controller.signal)
+    if (controller.signal.aborted) return
     config.setKey(key)
     token.value = ''
     ui.modals.value.key = false
@@ -82,7 +83,7 @@ onBeforeUnmount(() => {
     <main class="flex-1 container mx-auto px-4 py-6 max-w-xl">
       <div class="bg-app-bg/50 border border-app-border/50 rounded-md p-3 mb-6">
         <p class="text-xs text-nord-text-secondary leading-relaxed">
-          Enter your NordVPN access token to generate a session-only private
+          Enter a NordVPN access token to generate a session-only private
           key. The token is not stored and is used only for this request.
         </p>
       </div>
@@ -104,6 +105,7 @@ onBeforeUnmount(() => {
               autocomplete="off"
               placeholder="64-character hexadecimal token"
               maxlength="64"
+              :disabled="loading"
               class="w-full h-9 bg-app-bg border rounded px-3 pr-10 text-sm focus:border-app-accent focus:ring-1 focus:ring-app-accent transition-colors placeholder:text-nord-button-secondary font-mono"
               :class="error
                 ? 'border-nord-text-error'

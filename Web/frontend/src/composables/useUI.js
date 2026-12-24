@@ -22,7 +22,10 @@ export function useUI() {
     state.panel = false
   }
 
+  let qrRequestId = 0
+
   const closeQr = () => {
+    qrRequestId++
     state.modals.qr = false
     state.selectedServer = null
 
@@ -42,7 +45,11 @@ export function useUI() {
   }
 
   const showQr = async (server, createBlob) => {
-    const url = URL.createObjectURL(await createBlob())
+    const requestId = ++qrRequestId
+    const blob = await createBlob()
+    if (requestId !== qrRequestId) return
+
+    const url = URL.createObjectURL(blob)
     closeQr()
     state.selectedServer = server
     state.qrUrl = url

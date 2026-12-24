@@ -1,9 +1,6 @@
 import { ref } from 'vue'
-import { generate } from 'lean-qr'
-import { toSvgSource } from 'lean-qr/extras/svg'
 import { storage } from '@/services/storageService'
 import { Validators } from '@/utils/utils'
-import { createZipArchive } from '@/utils/zip'
 
 const SETTINGS_STORAGE_KEY = 'wg_gen_settings'
 const DEFAULT_SETTINGS = {
@@ -22,20 +19,26 @@ const COMBINATION_FOLDERS = Array.from({ length: 32 }, (_, mask) => {
   return names.length > 0 ? names.join('_') : 'Unknown'
 })
 
-function buildWireGuardConfig(privateKey, dns, publicKey, endpoint, keepalive) {
-  return `[Interface]
+function createConfigWriter(privateKey, { dns, endpoint, keepalive }) {
+  const prefix = `[Interface]
 PrivateKey=${privateKey || ''}
 Address=10.5.0.2/16
 DNS=${dns}
 
 [Peer]
-PublicKey=${publicKey}
-AllowedIPs=0.0.0.0/0,::/0
-Endpoint=${endpoint}:51820
+PublicKey=`
+  const endpointField = endpoint === 'station' ? 'ip' : 'endpoint'
+  const suffix = `:51820
 PersistentKeepalive=${keepalive}`
+
+  return server => `${prefix}${server.publicKey}
+AllowedIPs=0.0.0.0/0,::/0
+Endpoint=${server[endpointField]}${suffix}`
 }
 
 function sanitizeArchiveSegment(value, fallback) {
+  if (typeof value === 'string' && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(value)) return value
+
   const normalized = String(value ?? '')
     .normalize('NFKC')
     .replace(ARCHIVE_SEGMENT_PATTERN, '_')
@@ -47,21 +50,17 @@ function sanitizeArchiveSegment(value, fallback) {
 }
 
 function buildBatchFilePath(batchGroup, batchCountry, batchCity, server) {
-  const fileName = sanitizeArchiveSegment(server.fileName, 'server.conf')
-  const country = sanitizeArchiveSegment(server.country, 'Unknown_Country')
-  const city = sanitizeArchiveSegment(server.city, 'Unknown_City')
-  const geoPath = batchCity !== ''
-    ? fileName
-    : batchCountry === ''
-      ? `${country}/${city}/${fileName}`
-      : `${city}/${fileName}`
-
-  if (batchGroup !== '') {
-    return geoPath
+  let path = sanitizeArchiveSegment(server.fileName, 'server.conf')
+  if (!batchCity) {
+    path = `${sanitizeArchiveSegment(server.city, 'Unknown_City')}/${path}`
+    if (!batchCountry) {
+      path = `${sanitizeArchiveSegment(server.country, 'Unknown_Country')}/${path}`
+    }
   }
+  if (batchGroup) return path
 
   const groupFolder = COMBINATION_FOLDERS[server.groupMask] || 'Unknown'
-  return `${groupFolder}/${geoPath}`
+  return `${groupFolder}/${path}`
 }
 
 function normalizeStoredSettings(value) {
@@ -134,30 +133,27 @@ export function useConfig() {
   }
 
   const saveBlob = (blob, name) => {
-    const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
-    link.href = url
-    link.download = name
-    document.body.append(link)
-    link.click()
-    link.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 1_000)
+    const url = URL.createObjectURL(blob)
+    try {
+      link.href = url
+      link.download = name
+      document.body.append(link)
+      link.click()
+    } finally {
+      link.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 1_000)
+    }
   }
 
-  const buildText = server => buildWireGuardConfig(
-    privateKey.value,
-    settings.value.dns,
-    server.publicKey,
-    settings.value.endpoint === 'station' ? server.ip : server.endpoint,
-    settings.value.keepalive,
-  )
+  const buildText = server => createConfigWriter(privateKey.value, settings.value)(server)
 
   const download = server => {
     const blob = new Blob([buildText(server)], { type: 'application/x-wireguard-config' })
     saveBlob(blob, sanitizeArchiveSegment(server.fileName, 'server.conf'))
   }
 
-  const downloadBatch = (servers, filters = {}) => {
+  const downloadBatch = async (servers, filters = {}) => {
     const targetGroup = filters.group || ''
     const targetCountry = filters.country || ''
     const targetCity = filters.city || ''
@@ -172,10 +168,11 @@ export function useConfig() {
     if (targetCity) archiveParts.push(sanitizeArchiveSegment(targetCity, 'City'))
     if (archiveParts.length === 1) archiveParts.push('All')
 
-    const encoder = new TextEncoder()
+    const writeConfig = createConfigWriter(privateKey.value, settings.value)
+    const { createZipArchive } = await import('@/utils/zip')
     const entries = servers.map(server => ({
       name: buildBatchFilePath(targetGroup, targetCountry, targetCity, server),
-      data: encoder.encode(buildText(server)),
+      data: writeConfig(server),
     }))
 
     const archive = createZipArchive(entries)
@@ -187,8 +184,13 @@ export function useConfig() {
 
   const copy = server => navigator.clipboard.writeText(buildText(server))
 
-  const getQrBlob = server => {
-    const code = generate(buildText(server))
+  const getQrBlob = async server => {
+    const text = buildText(server)
+    const [{ generate }, { toSvgSource }] = await Promise.all([
+      import('lean-qr'),
+      import('lean-qr/extras/svg'),
+    ])
+    const code = generate(text)
     const svgText = toSvgSource(code, {
       on: '#000000',
       off: '#ffffff',

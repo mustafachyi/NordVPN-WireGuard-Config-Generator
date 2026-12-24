@@ -1,17 +1,9 @@
-<script setup>
-import Icon from '@/components/Icon.vue'
-
+<script>
 const ACTIONS = [
   { event: 'download', icon: 'downloadConfig', label: 'Download' },
   { event: 'copy', icon: 'copyConfig', label: 'Copy' },
   { event: 'show-qr', icon: 'showQr', label: 'QR Code' },
 ]
-
-const props = defineProps({
-  server: { type: Object, required: true },
-})
-
-const emit = defineEmits(['download', 'copy', 'show-qr', 'copy-ip'])
 
 const getLoadClass = load => {
   if (load <= 20) return 'bg-nord-load-low-bg text-nord-load-low-text'
@@ -21,9 +13,7 @@ const getLoadClass = load => {
   return 'bg-nord-load-critical-bg text-nord-load-critical-text'
 }
 
-const getTags = mask => {
-  if (!mask) return []
-
+const TAGS = Array.from({ length: 32 }, (_, mask) => {
   const tags = []
   if (mask & 1) tags.push('Standard')
   if (mask & 2) tags.push('P2P')
@@ -31,7 +21,17 @@ const getTags = mask => {
   if (mask & 8) tags.push('Onion')
   if (mask & 16) tags.push('Double VPN')
   return tags
-}
+})
+</script>
+
+<script setup>
+import Icon from '@/components/Icon.vue'
+
+const props = defineProps({
+  server: { type: Object, required: true },
+})
+
+const emit = defineEmits(['download', 'copy', 'show-qr', 'copy-ip'])
 
 const copyIp = () => {
   if (props.server.ip) {
@@ -86,7 +86,7 @@ const copyIp = () => {
       </button>
 
       <span
-        v-for="tag in getTags(server.groupMask)"
+        v-for="tag in TAGS[server.groupMask]"
         :key="tag"
         class="px-2 py-0.5 rounded bg-nord-button-secondary/40 border border-nord-button-secondary text-nord-text-primary text-xs font-medium shadow-sm"
       >

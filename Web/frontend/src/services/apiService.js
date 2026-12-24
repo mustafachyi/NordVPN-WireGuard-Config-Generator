@@ -7,6 +7,7 @@ async function request(endpoint, options = {}) {
   let abortReason = ''
 
   const abortFromExternalSignal = () => {
+    if (controller.signal.aborted) return
     abortReason = 'cancelled'
     controller.abort()
   }
@@ -18,6 +19,7 @@ async function request(endpoint, options = {}) {
   }
 
   const timeoutId = setTimeout(() => {
+    if (controller.signal.aborted) return
     abortReason = 'timeout'
     controller.abort()
   }, REQUEST_TIMEOUT_MS)
@@ -73,6 +75,7 @@ export const api = {
   getServers: () => request('/servers'),
   genKey: (token, signal) => request('/key', {
     method: 'POST',
+    redirect: 'error',
     body: JSON.stringify({ token }),
     signal,
   }),

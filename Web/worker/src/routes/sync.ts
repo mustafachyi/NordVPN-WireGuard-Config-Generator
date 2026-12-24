@@ -11,7 +11,7 @@ syncRoute.post("/", async (context) => {
   context.header("Cache-Control", "no-store");
 
   const providedToken = getBearerToken(context.req.header("authorization"));
-  if (!providedToken || !await secretsMatch(providedToken, context.env.SYNC_TOKEN)) {
+  if (!providedToken || !context.env.SYNC_TOKEN || !await secretsMatch(providedToken, context.env.SYNC_TOKEN)) {
     return context.json({ error: "Unauthorized" }, 401);
   }
 

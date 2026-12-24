@@ -25,6 +25,7 @@ export const Validators = {
   DNS: {
     valid: value => isEmpty(value) || (
       typeof value === 'string'
+      && !/[\r\n]/.test(value)
       && value.split(',').every(address => {
         const trimmedAddress = address.trim()
         return RX.IPV4.test(trimmedAddress) && trimmedAddress.split('.').every(segment => {
