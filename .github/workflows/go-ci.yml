@@ -89,7 +89,7 @@ jobs:
       - name: Scan vulnerabilities
         env:
           GOFLAGS: ""
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   platform-tests:
     strategy:
