@@ -35,7 +35,20 @@ func TestProcessUnavailableWorkingDirectory(t *testing.T) {
 		}
 	}
 	if _, err := g.Process(t.Context(), parserKey(1), models.UserPreferences{DNS: "1.1.1.1"}); !errors.Is(err, want) {
-		t.Fatalf("working directory resolution error = %v", err)
+		t.Fatalf("unavailable working directory error = %v", err)
+	}
+}
+
+func TestProcessDirectoryResolutionFailure(t *testing.T) {
+	out := &statusClearWriter{remaining: 2}
+	g := terminalGenerator(out)
+	defer g.consoleManager.StopStatus()
+	want := errors.New("cannot resolve working directory")
+	g.resolveDir = func(string) (string, error) { return "", want }
+
+	path, err := g.Process(t.Context(), parserKey(1), models.UserPreferences{DNS: "1.1.1.1"})
+	if path != "" || !errors.Is(err, want) || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Process() = %q, %v, want empty path and both resolution and terminal errors", path, err)
 	}
 }
 

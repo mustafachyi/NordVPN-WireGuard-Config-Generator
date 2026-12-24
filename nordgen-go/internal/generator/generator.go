@@ -46,6 +46,7 @@ type Generator struct {
 	consoleManager *ui.ConsoleManager
 	Stats          models.GenerationStats
 	workingDir     string
+	resolveDir     func(string) (string, error)
 	now            func() time.Time
 }
 
@@ -54,6 +55,7 @@ func NewGenerator(client serverClient, consoleManager *ui.ConsoleManager) *Gener
 		client:         client,
 		consoleManager: consoleManager,
 		workingDir:     ".",
+		resolveDir:     filepath.Abs,
 		now:            time.Now,
 	}
 }
@@ -204,7 +206,7 @@ func (g *Generator) Process(ctx context.Context, privateKey string, prefs models
 		return "", g.withConsoleError(fmt.Errorf("no servers matched filters"))
 	}
 
-	workingDir, err := filepath.Abs(g.workingDir)
+	workingDir, err := g.resolveDir(g.workingDir)
 	if err != nil {
 		g.consoleManager.StopStatus()
 		return "", g.withConsoleError(err)
