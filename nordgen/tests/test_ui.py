@@ -1,6 +1,6 @@
 import getpass
 import warnings
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from typing import Any
 
 import pytest
@@ -649,3 +649,106 @@ def test_clear_and_wait_terminal_paths(
         input_terminal=False,
     )
     manager.wait()
+
+
+def test_summary_preserves_literal_path() -> None:
+    output = StringIO()
+    manager = ConsoleManager(StringIO(), output)
+    manager.summary("C:/[red]/configs", GenerationStats(), 1)
+    assert "C:/[red]/configs" in output.getvalue()
+
+
+def test_narrow_console_preserves_key(key_factory) -> None:
+    output = StringIO()
+    manager = ConsoleManager(StringIO(), output)
+    manager.console.width = 32
+    key = key_factory(2)
+    manager.show_key(key)
+    assert key in output.getvalue()
+
+
+def test_legacy_output_encoding() -> None:
+    buffer = BytesIO()
+    with TextIOWrapper(buffer, encoding="cp1252") as output:
+        manager = ConsoleManager(StringIO(), output)
+        manager.fail("Failed")
+        manager.success("Done")
+        manager.info("Info")
+        manager.summary("configs", GenerationStats(), 1)
+        output.flush()
+        for label in (b"Failed", b"Done", b"Info", b"Optimized"):
+            assert label in buffer.getvalue()
+
+
+def test_overlong_line_cannot_supply_next_preference() -> None:
+    manager = ConsoleManager(StringIO("\n" + "x" * 4113 + "15\nno\n"), StringIO())
+    with pytest.raises(ValueError, match="maximum length"):
+        manager.prompt_preferences(UserPreferences(), frozenset())
+
+
+def test_summary_preserves_long_path() -> None:
+    output = StringIO()
+    manager = ConsoleManager(StringIO(), output)
+    manager.console.width = 80
+    manager.summary("C:/" + "directory/" * 12 + "configs", GenerationStats(), 1)
+    assert "configs" in output.getvalue()
+
+
+def test_wait_ignores_excess_input() -> None:
+    manager = ConsoleManager(StringIO("x" * 9000), StringIO(), input_terminal=True)
+    manager.wait()
+
+
+def test_clear_and_unobserved_progress_errors(monkeypatch):
+    manager = ConsoleManager(StringIO(), StringIO(), output_terminal=True)
+
+    def fail_clear():
+        raise OSError("clear")
+
+    monkeypatch.setattr(manager.console, "clear", fail_clear)
+    with pytest.raises(ConsoleOutputError):
+        manager.clear()
+    assert str(manager.output_error) == "clear"
+    progress = FakeProgress()
+    progress.advance_error = OSError("advance")
+    with pytest.raises(ConsoleOutputError) as failure:
+        ProgressHandle(progress, 3).advance()
+    assert failure.value.__cause__ is progress.advance_error
+
+
+@pytest.mark.parametrize("stage", ["start", "add_task"])
+def test_progress_setup_preserves_first_error(stage, monkeypatch):
+    manager = ConsoleManager(StringIO(), StringIO(), output_terminal=True)
+    progress = FakeProgress()
+    progress.stop_error = OSError("stop")
+    first = OSError(stage)
+
+    def fail(*args, **kwargs):
+        raise first
+
+    monkeypatch.setattr(progress, stage, fail)
+    monkeypatch.setattr(ui_module, "Progress", lambda *args, **kwargs: progress)
+    with pytest.raises(ConsoleOutputError) as failure:
+        with manager.progress(2, "Writing"):
+            pytest.fail("progress setup succeeded")
+    assert progress.stopped == (stage == "add_task")
+    assert manager.output_error is failure.value.__cause__ is first
+
+
+@pytest.mark.parametrize("display", ["status", "progress"])
+def test_display_cleanup_preserves_body_error(display, monkeypatch):
+    manager = ConsoleManager(StringIO(), StringIO(), output_terminal=True)
+    stop_error = OSError("stop")
+    if display == "status":
+        widget = FakeStatus(stop_error=stop_error)
+        monkeypatch.setattr(manager.console, "status", lambda *args, **kwargs: widget)
+        context = manager.status("Working")
+    else:
+        widget = FakeProgress()
+        widget.stop_error = stop_error
+        monkeypatch.setattr(ui_module, "Progress", lambda *args, **kwargs: widget)
+        context = manager.progress(2, "Writing")
+    with pytest.raises(RuntimeError, match="body"):
+        with context:
+            raise RuntimeError("body")
+    assert widget.stopped and manager.output_error is stop_error

@@ -7,6 +7,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/term"
 
@@ -98,7 +101,10 @@ func TestPromptPreferencesRepromptsInvalidValues(t *testing.T) {
 		Keepalive: 25,
 	}
 
-	preferences := manager.PromptPreferences(defaults, map[string]bool{})
+	preferences, err := manager.PromptPreferences(defaults, map[string]bool{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if preferences.DNS != "1.1.1.1" ||
 		!preferences.UseIP ||
 		preferences.Keepalive != 15 ||
@@ -115,7 +121,7 @@ func TestPromptPreferencesRepromptsInvalidDNS(t *testing.T) {
 	input := strings.NewReader("invalid\n2001:0db8::1\n")
 	manager := NewConsoleManager(input, &bytes.Buffer{})
 
-	preferences := manager.PromptPreferences(
+	preferences, err := manager.PromptPreferences(
 		models.UserPreferences{
 			DNS:       "1.1.1.1",
 			Keepalive: 25,
@@ -127,6 +133,9 @@ func TestPromptPreferencesRepromptsInvalidDNS(t *testing.T) {
 		},
 	)
 
+	if err != nil {
+		t.Fatal(err)
+	}
 	if preferences.DNS != "2001:db8::1" {
 		t.Fatalf("DNS = %q", preferences.DNS)
 	}
@@ -150,16 +159,17 @@ func TestNonTerminalStatusAndProgress(t *testing.T) {
 }
 
 func TestSummary(t *testing.T) {
+	t.Setenv("COLUMNS", "80")
 	var output bytes.Buffer
 	manager := NewConsoleManager(strings.NewReader(""), &output)
 	manager.Summary("configs", models.GenerationStats{Total: 2, Best: 1}, 1.25)
 
 	text := output.String()
 	for _, expected := range []string{
-		"Output Directory:    configs",
-		"Total Files Written: 3",
-		"Standard:       2",
-		"Optimized:      1",
+		"Output Directory:     configs",
+		"Total Files Written:  3",
+		"Standard:        2",
+		"Optimized:       1",
 		"1.25s",
 	} {
 		if !strings.Contains(text, expected) {
@@ -238,8 +248,8 @@ func TestPromptSecretRawTerminalErrors(t *testing.T) {
 			manager.makeRaw = func(int) (*term.State, error) { return &term.State{}, nil }
 			manager.restore = func(int, *term.State) error { return test.restoreErr }
 
-			_, err := manager.PromptSecret("Token")
-			if !errors.Is(err, test.wantErr) {
+			value, err := manager.PromptSecret("Token")
+			if value != "" || !errors.Is(err, test.wantErr) {
 				t.Fatalf("PromptSecret() error = %v, want %v", err, test.wantErr)
 			}
 		})
@@ -354,20 +364,191 @@ func TestPromptSecretRawTerminalBoundsControlInput(t *testing.T) {
 
 func TestPromptHelpersUseDefaults(t *testing.T) {
 	manager := NewConsoleManager(strings.NewReader("\n"), &bytes.Buffer{})
-	if !manager.promptBool("Enabled?", true) {
+	if value, err := manager.promptBool("Enabled?", true); !value || err != nil {
 		t.Fatal("promptBool() did not use true default")
 	}
 
 	manager = NewConsoleManager(strings.NewReader("n\n"), &bytes.Buffer{})
-	if manager.promptBool("Enabled?", true) {
+	if value, err := manager.promptBool("Enabled?", true); value || err != nil {
 		t.Fatal("promptBool() did not accept no")
 	}
 
 	manager = NewConsoleManager(strings.NewReader(""), &bytes.Buffer{})
-	if manager.promptString("Value", "default") != "default" {
+	if value, err := manager.promptString("Value", "default", 4096); value != "" || err != nil {
 		t.Fatal("promptString() did not use default after EOF")
 	}
-	if manager.promptInt("Number", 7, 0, 10) != 7 {
+	if value, err := manager.promptInt("Number", 7, 0, 10); value != 7 || err != nil {
 		t.Fatal("promptInt() did not use default after EOF")
+	}
+}
+
+func TestPreferenceInputBoundaries(t *testing.T) {
+	defaults := models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25}
+	var output bytes.Buffer
+	manager := NewConsoleManager(strings.NewReader("\n"+strings.Repeat("x", 4113)+"15\nno\n"), &output)
+	if _, err := manager.PromptPreferences(defaults, nil); err == nil || !strings.Contains(err.Error(), "without a line ending") || strings.Contains(output.String(), "PersistentKeepalive") {
+		t.Fatalf("discard limit error = %v, output = %q", err, output.String())
+	}
+	manager = NewConsoleManager(strings.NewReader("\n"+strings.Repeat("x", 17)+"\n1_5\nyes\n"), &output)
+	prefs, err := manager.PromptPreferences(defaults, nil)
+	if err != nil || prefs.UseIP || prefs.Keepalive != 15 || !prefs.ExcludeDedicated {
+		t.Fatalf("preferences = %+v, error = %v", prefs, err)
+	}
+	manager = NewConsoleManager(strings.NewReader("x"), failingWriter{})
+	if _, err := manager.PromptPreferences(defaults, nil); err == nil {
+		t.Fatal("prompt ignored output failure")
+	}
+}
+
+func TestNarrowKeyAndLongLiteralPath(t *testing.T) {
+	var output bytes.Buffer
+	manager := NewConsoleManager(strings.NewReader(""), &output)
+	manager.width = 32
+	key := strings.Repeat("x", 43) + "="
+	manager.ShowKey(key)
+	if output.String() != key+"\n" {
+		t.Fatalf("narrow key output = %q", output.String())
+	}
+	manager.width = 80
+	output.Reset()
+	manager.ShowKey(key)
+	if !strings.Contains(output.String(), "│ "+key+" │") {
+		t.Fatalf("key panel = %q", output.String())
+	}
+	output.Reset()
+	manager.Summary("C:/[red]/"+strings.Repeat("λ", 97)+"/configs", models.GenerationStats{}, 1)
+	if !strings.Contains(output.String(), "C:/[red]") || !strings.Contains(output.String(), "configs") || strings.Count(output.String(), "λ") != 97 {
+		t.Fatalf("path output = %q", output.String())
+	}
+}
+
+func BenchmarkProgress(b *testing.B) {
+	manager := NewConsoleManager(strings.NewReader(""), io.Discard)
+	manager.outputTerminal = true
+	manager.StartProgress(100, "Writing")
+	for b.Loop() {
+		manager.UpdateProgress(45, 100, "Writing")
+	}
+	manager.StopProgress()
+}
+
+func TestConsoleOutputDetection(t *testing.T) {
+	t.Setenv("COLUMNS", "invalid")
+	manager := NewConsoleManager(strings.NewReader(""), createTestInput(t, nil))
+	if manager.outputTerminal || manager.width != 80 {
+		t.Fatalf("file output terminal = %t, width = %d", manager.outputTerminal, manager.width)
+	}
+	output := TerminalOutput{Writer: io.Discard, Width: 96}
+	manager = NewConsoleManager(strings.NewReader(""), output)
+	if !manager.outputTerminal || manager.width != 96 {
+		t.Fatalf("terminal output enabled = %t, width = %d", manager.outputTerminal, manager.width)
+	}
+	t.Setenv("COLUMNS", "40")
+	manager = NewConsoleManager(strings.NewReader(""), output)
+	if manager.width != 40 {
+		t.Fatalf("COLUMNS width = %d", manager.width)
+	}
+}
+
+func TestPromptReadFailures(t *testing.T) {
+	manager := NewConsoleManager(strings.NewReader(""), io.Discard)
+	if value, err := manager.PromptSecret("Token"); value != "" || err == nil || err.Error() != "input ended before a value was read" {
+		t.Fatalf("empty token input error = %v", err)
+	}
+	for _, prefix := range []string{"partial", strings.Repeat("x", maxTokenReadBytes+1)} {
+		input := io.MultiReader(strings.NewReader(prefix), iotest.ErrReader(io.ErrClosedPipe))
+		manager = NewConsoleManager(input, io.Discard)
+		if value, err := manager.PromptSecret("Token"); value != "" || !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("token read error after %d bytes = %v", len(prefix), err)
+		}
+	}
+	manager = NewConsoleManager(iotest.ErrReader(io.ErrClosedPipe), io.Discard)
+	if _, err := manager.PromptPreferences(models.UserPreferences{}, map[string]bool{"dns": true, "use_ip": true}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("keepalive read error = %v", err)
+	}
+}
+
+type stalledInput struct{}
+
+func (stalledInput) Read([]byte) (int, error) { return 0, nil }
+
+func TestMaskedReadNoProgress(t *testing.T) {
+	manager := NewConsoleManager(stalledInput{}, io.Discard)
+	if value, err := manager.readMasked(stalledInput{}); value != "" || !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("stalled input error = %v", err)
+	}
+}
+
+type limitedOutput struct {
+	bytes.Buffer
+	remaining int
+}
+
+func (w *limitedOutput) Write(p []byte) (int, error) {
+	if w.remaining == 0 {
+		return 0, io.ErrClosedPipe
+	}
+	w.remaining--
+	return w.Buffer.Write(p)
+}
+
+func TestPromptSecretOutputFailures(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		input    string
+		writes   int
+		terminal bool
+	}{
+		{"redirected newline", "secret\n", 1, false},
+		{"mask", "X\n", 1, true},
+		{"backspace", "X\b\n", 2, true},
+		{"terminal newline", "X\n", 2, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			output := &limitedOutput{remaining: test.writes}
+			manager := NewConsoleManager(createTestInput(t, []byte(test.input)), output)
+			manager.inputTerminal = test.terminal
+			manager.makeRaw = func(int) (*term.State, error) { return &term.State{}, nil }
+			restored := false
+			manager.restore = func(int, *term.State) error { restored = true; return nil }
+			value, err := manager.PromptSecret("Token")
+			if value != "" || !errors.Is(err, io.ErrClosedPipe) || !errors.Is(manager.Err(), io.ErrClosedPipe) || restored != test.terminal {
+				t.Fatalf("output failure = %v, retained = %v, restored = %t", err, manager.Err(), restored)
+			}
+			if strings.Contains(output.String(), "X") || strings.Contains(output.String(), "secret") {
+				t.Fatal("secret echoed")
+			}
+		})
+	}
+}
+
+func TestSpinnerStopsOnOutputFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		output := &limitedOutput{remaining: 2}
+		manager := NewConsoleManager(strings.NewReader(""), TerminalOutput{Writer: output})
+		manager.StartStatus("Loading")
+		defer manager.StopStatus()
+		select {
+		case <-manager.spinnerExited:
+		case <-time.After(time.Second):
+			t.Fatal("spinner stayed active after a write failure")
+		}
+		if !errors.Is(manager.Err(), io.ErrClosedPipe) || strings.Count(output.String(), "Loading") != 2 {
+			t.Fatalf("status output = %q, error = %v", output.String(), manager.Err())
+		}
+	})
+}
+
+func TestInitialProgressAndWaitWriteFailures(t *testing.T) {
+	manager := NewConsoleManager(strings.NewReader(""), TerminalOutput{Writer: failingWriter{}})
+	if manager.StartProgress(1, "Writing") || manager.progressActive.Load() || manager.Err() == nil {
+		t.Fatal("progress remained active after initial output failure")
+	}
+	input := strings.NewReader("\n")
+	manager = NewConsoleManager(input, failingWriter{})
+	manager.inputTerminal = true
+	manager.Wait()
+	if manager.Err() == nil || input.Len() != 1 {
+		t.Fatal("failed exit prompt should retain the error and leave input unread")
 	}
 }

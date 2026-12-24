@@ -17,7 +17,7 @@ from .models import Coordinates, GenerationStats, Server, UserPreferences
 from .permissions import secure_output_root
 from .server_parser import parse_servers, valid_coordinates
 from .ui import ConsoleManager, ProgressHandle
-from .wireguard import WireGuardValueError, build_config, validate_key
+from .wireguard import ConfigTemplate, WireGuardValueError, validate_key
 
 FILE_NAME_MAX_BYTES = 15
 DIRECTORY_MAX_BYTES = 64
@@ -41,7 +41,6 @@ class FileJob:
 
 class FilePathAllocator:
     def __init__(self) -> None:
-        self._used: set[Path] = set()
         self._next_suffix: dict[Path, int] = {}
 
     def allocate(
@@ -49,20 +48,17 @@ class FilePathAllocator:
         directory: Path,
         name_root: str,
     ) -> Path:
-        base = directory / name_root
-        suffix = self._next_suffix.get(base, 0)
+        base = directory / f"{name_root}.conf"
+        candidate = base
+        suffix = self._next_suffix.get(base, 1)
 
-        while True:
-            file_name = f"{name_root}.conf" if suffix == 0 else f"{name_root}_{suffix}.conf"
-            candidate = directory / file_name
+        while candidate in self._next_suffix:
+            candidate = directory / f"{name_root}_{suffix}.conf"
             suffix += 1
 
-            if candidate in self._used:
-                continue
-
-            self._used.add(candidate)
-            self._next_suffix[base] = suffix
-            return candidate
+        self._next_suffix[candidate] = 1
+        self._next_suffix[base] = suffix
+        return candidate
 
 
 class Generator:
@@ -102,6 +98,8 @@ class Generator:
 
             try:
                 raw_servers = await servers_task
+                if not raw_servers:
+                    raise GenerationError("server data was empty")
             except BaseException:
                 geo_task.cancel()
                 await asyncio.gather(
@@ -109,14 +107,6 @@ class Generator:
                     return_exceptions=True,
                 )
                 raise
-
-            if not raw_servers:
-                geo_task.cancel()
-                await asyncio.gather(
-                    geo_task,
-                    return_exceptions=True,
-                )
-                raise GenerationError("server data was empty")
 
             try:
                 coordinates = await geo_task
@@ -145,6 +135,8 @@ class Generator:
                     preferences.exclude_dedicated,
                     preferences.use_ip,
                 )
+                del raw_servers, servers_task
+                await asyncio.sleep(0)
                 parsed.sort(key=_server_sort_key)
 
                 unique_servers: list[Server] = []
@@ -157,28 +149,10 @@ class Generator:
                     seen_hostnames.add(server.hostname)
                     unique_servers.append(server)
 
+                del parsed, seen_hostnames
                 if not unique_servers:
                     raise GenerationError("no servers matched filters")
 
-                best_servers: list[Server] = []
-                seen_best: set[tuple[str, str, str]] = set()
-
-                for server in unique_servers:
-                    key = (
-                        server.combo,
-                        server.country,
-                        server.city,
-                    )
-                    if key in seen_best:
-                        continue
-
-                    seen_best.add(key)
-                    best_servers.append(server)
-
-                self.stats = GenerationStats(
-                    total=len(unique_servers),
-                    best=len(best_servers),
-                )
                 output_name = _output_directory_name(self._time_ns())
 
                 try:
@@ -196,20 +170,11 @@ class Generator:
                 jobs = self._build_jobs(
                     temporary_root,
                     unique_servers,
-                    "configs",
                     private_key,
                     preferences,
                 )
-                jobs.extend(
-                    self._build_jobs(
-                        temporary_root,
-                        best_servers,
-                        "best_configs",
-                        private_key,
-                        preferences,
-                    )
-                )
 
+            del unique_servers
             self.ui.success("Dataset processed")
 
             await self._write_jobs(
@@ -249,31 +214,31 @@ class Generator:
         self,
         root: Path,
         servers: list[Server],
-        subdirectory: str,
         private_key: str,
         preferences: UserPreferences,
     ) -> list[FileJob]:
         allocator = FilePathAllocator()
         jobs: list[FileJob] = []
+        best_jobs: list[FileJob] = []
+        directories: dict[tuple[str, str, str], Path] = {}
+        template = ConfigTemplate(private_key, preferences.dns, preferences.keepalive)
 
         for server in servers:
-            country = canonical_path_segment(
-                server.country,
-                DIRECTORY_MAX_BYTES,
-            )
-            city = canonical_path_segment(
-                server.city,
-                DIRECTORY_MAX_BYTES,
-            )
-            combo = canonical_path_segment(
-                server.combo,
-                DIRECTORY_MAX_BYTES,
-            )
+            key = (server.combo, server.country, server.city)
+            directory = directories.get(key)
+            best_directory = None
+            if directory is None:
+                location = Path(
+                    *(canonical_path_segment(part, DIRECTORY_MAX_BYTES) for part in key)
+                )
+                directory = root / "configs" / location
+                directories[key] = directory
+                best_directory = root / "best_configs" / location
+
             name_root = canonical_path_segment(
                 server.name,
                 FILE_NAME_MAX_BYTES,
             )
-            directory = root / subdirectory / combo / country / city
             path = allocator.allocate(
                 directory,
                 name_root,
@@ -281,18 +246,18 @@ class Generator:
             endpoint = server.station if preferences.use_ip else server.hostname
 
             try:
-                content = build_config(
-                    private_key,
-                    server.public_key,
-                    endpoint,
-                    preferences.dns,
-                    preferences.keepalive,
-                )
+                content = template.render(server.public_key, endpoint)
             except WireGuardValueError as error:
                 raise GenerationError(f"server {server.hostname}: {error}") from error
 
             jobs.append(FileJob(path, content))
 
+            if best_directory is not None:
+                best_path = allocator.allocate(best_directory, name_root)
+                best_jobs.append(FileJob(best_path, content))
+
+        self.stats = GenerationStats(total=len(jobs), best=len(best_jobs))
+        jobs.extend(best_jobs)
         return jobs
 
     async def _write_jobs(
@@ -307,19 +272,19 @@ class Generator:
         with self.ui.status("Preparing file system..."):
             directories: set[Path] = set()
 
-            for job in jobs:
+            for parent in {job.path.parent for job in jobs}:
                 try:
-                    relative_directory = job.path.parent.relative_to(root)
+                    relative_directory = parent.relative_to(root)
                 except ValueError as error:
                     raise GenerationError(
-                        f"configuration path escapes output root: {job.path}"
+                        f"configuration path escapes output root: {parent}"
                     ) from error
 
                 directory = root
 
                 for segment in relative_directory.parts:
                     if segment == os.pardir:
-                        raise GenerationError(f"configuration path escapes output root: {job.path}")
+                        raise GenerationError(f"configuration path escapes output root: {parent}")
 
                     directory /= segment
                     directories.add(directory)
@@ -332,9 +297,10 @@ class Generator:
                         os.fspath(path),
                     ),
                 ):
-                    directory.mkdir(mode=0o700)
-
-                    if os.name != "nt":
+                    if os.name == "nt":
+                        directory.mkdir()
+                    else:
+                        directory.mkdir(mode=0o700)
                         directory.chmod(0o700)
             except OSError as error:
                 raise GenerationError(f"prepare output directories: {error}") from error
@@ -361,10 +327,15 @@ class Generator:
             except asyncio.CancelledError:
                 stop_event.set()
 
-                try:
-                    await asyncio.shield(write_task)
-                except Exception:
-                    pass
+                while True:
+                    try:
+                        await asyncio.shield(write_task)
+                    except asyncio.CancelledError:
+                        if not write_task.done():
+                            continue
+                    except Exception:
+                        pass
+                    break
 
                 raise
 
@@ -376,16 +347,18 @@ def canonical_path_segment(
     maximum_bytes: int = 0,
 ) -> str:
     normalized = segment.strip().lower()
-    mapped = "".join(
-        "_"
-        if (
-            unicodedata.category(character).startswith("C")
-            or character.isspace()
-            or character in '<>:"/\\|?*'
+    mapped = normalized
+    if not normalized.isalnum():
+        mapped = "".join(
+            "_"
+            if (
+                unicodedata.category(character).startswith("C")
+                or character.isspace()
+                or character in '<>:"/\\|?*'
+            )
+            else character
+            for character in normalized
         )
-        else character
-        for character in normalized
-    )
 
     if maximum_bytes > 0:
         mapped = truncate_utf8(
@@ -408,9 +381,6 @@ def canonical_path_segment(
             )
 
         mapped = mapped.rstrip(". ")
-
-        if mapped in {"", ".", ".."}:
-            return "unknown"
 
     return mapped
 
@@ -515,7 +485,7 @@ def _write_jobs_parallel(
     progress: ProgressHandle,
     stop_event: threading.Event,
 ) -> None:
-    job_queue: queue.Queue[FileJob] = queue.Queue()
+    job_queue: queue.SimpleQueue[FileJob] = queue.SimpleQueue()
 
     for job in jobs:
         job_queue.put_nowait(job)
@@ -558,11 +528,17 @@ def _write_jobs_parallel(
 
     workers = [threading.Thread(target=worker) for _ in range(worker_count)]
 
-    for thread in workers:
-        thread.start()
-
-    for thread in workers:
-        thread.join()
+    started = 0
+    try:
+        for thread in workers:
+            thread.start()
+            started += 1
+    except BaseException:
+        stop_event.set()
+        raise
+    finally:
+        for thread in workers[:started]:
+            thread.join()
 
     if first_error is not None:
         raise GenerationError(f"write configuration files: {first_error}") from first_error
@@ -577,32 +553,22 @@ def _write_file_exclusive(
 ) -> None:
     descriptor = os.open(
         path,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
         0o600,
     )
 
     try:
-        with os.fdopen(
-            descriptor,
-            "wb",
-        ) as output:
-            output.write(content)
-
-        descriptor = -1
-    except BaseException:
         try:
+            while content:
+                written = os.write(descriptor, content)
+                if not written:
+                    raise OSError("configuration write made no progress")
+                content = content[written:]
+        finally:
             os.close(descriptor)
-        except OSError:
-            pass
-
-        descriptor = -1
-
+    except BaseException:
         try:
             path.unlink()
         except OSError:
             pass
-
         raise
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)

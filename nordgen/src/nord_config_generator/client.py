@@ -1,7 +1,6 @@
 import base64
 import json
 from dataclasses import dataclass
-from math import isfinite
 from types import TracebackType
 from typing import Self, cast
 
@@ -9,6 +8,7 @@ import aiohttp
 
 from .constants import CREDS_URL, GEO_URL, SERVERS_URL
 from .models import Coordinates
+from .server_parser import valid_coordinates
 from .wireguard import WireGuardValueError, validate_key
 
 CREDENTIALS_RESPONSE_LIMIT = 64 * 1024
@@ -125,23 +125,11 @@ class NordClient:
             or isinstance(longitude, bool)
             or not isinstance(latitude, int | float)
             or not isinstance(longitude, int | float)
+            or not valid_coordinates(latitude, longitude)
         ):
             raise NordClientError("geolocation response contained invalid coordinates")
 
-        normalized_latitude = float(latitude)
-        normalized_longitude = float(longitude)
-
-        if (
-            not isfinite(normalized_latitude)
-            or not isfinite(normalized_longitude)
-            or normalized_latitude < -90
-            or normalized_latitude > 90
-            or normalized_longitude < -180
-            or normalized_longitude > 180
-        ):
-            raise NordClientError("geolocation response contained invalid coordinates")
-
-        return Coordinates(normalized_latitude, normalized_longitude)
+        return Coordinates(float(latitude), float(longitude))
 
     async def get_servers(self) -> list[object]:
         try:
@@ -201,10 +189,6 @@ class NordClient:
 
                     body.extend(chunk)
 
-        except UnauthorizedError:
-            raise
-        except NordClientError:
-            raise
         except (TimeoutError, aiohttp.ClientError) as error:
             raise NordClientError(f"perform request: {error}") from error
 
@@ -213,5 +197,5 @@ class NordClient:
 
         try:
             return cast(object, json.loads(body))
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        except (ValueError, RecursionError) as error:
             raise NordClientError(f"decode response: {error}") from error

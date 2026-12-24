@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,9 @@ func TestSanitizePathSegment(t *testing.T) {
 		"..":             "unknown",
 		"New York":       "new_york",
 		"A/B:C*D?":       "a_b_c_d_",
+		"\x1cName\x1f":   "name",
+		"\u0130stanbul":  "i\u0307stanbul",
+		"a\u0378b":       "a_b",
 		"name.":          "name",
 		"CON":            "_con",
 		"lpt9.txt":       "_lpt9.txt",
@@ -49,6 +53,9 @@ func TestSanitizePathSegment(t *testing.T) {
 		"line\nbreak":    "line_break",
 		"tab\tseparated": "tab_separated",
 		"name\u202econf": "name_conf",
+		"COM":            "com",
+		"COM10":          "com10",
+		"COM0":           "com0",
 		"CONIN$":         "_conin$",
 		"COM¹":           "_com¹",
 	}
@@ -115,6 +122,15 @@ func TestProcessWritesAtomicPrivateOutput(t *testing.T) {
 	err = filepath.WalkDir(path, func(current string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if entry.IsDir() && runtime.GOOS != "windows" {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().Perm() != 0700 {
+				t.Errorf("mode for %s = %o", current, info.Mode().Perm())
+			}
 		}
 		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".conf") {
 			configPaths = append(configPaths, current)
@@ -264,7 +280,7 @@ func TestBuildJobsResolvesFilenameCollisions(t *testing.T) {
 		{Name: "a/b", Hostname: "sanitized.one.example", Country: "Country", City: "City", Combo: "standard", PublicKey: parserKey(7)},
 		{Name: "a:b", Hostname: "sanitized.two.example", Country: "Country", City: "City", Combo: "standard", PublicKey: parserKey(8)},
 	}
-	jobs, err := generator.buildJobs(t.TempDir(), servers, "configs", parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25})
+	jobs, err := generator.buildJobs(t.TempDir(), servers, parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25})
 	if err != nil {
 		t.Fatalf("buildJobs() error = %v", err)
 	}
@@ -276,6 +292,7 @@ func TestBuildJobsResolvesFilenameCollisions(t *testing.T) {
 		"abcdefghijklmno_1.conf",
 		"a_b.conf",
 		"a_b_1.conf",
+		"same.conf",
 	}
 	if len(jobs) != len(want) {
 		t.Fatalf("job count = %d, want %d", len(jobs), len(want))
@@ -299,7 +316,7 @@ func TestBuildJobsBoundsDirectorySegments(t *testing.T) {
 	servers := []models.Server{{
 		Name: "server", Hostname: "server.example.com", Country: longSegment, City: longSegment, Combo: "standard", PublicKey: parserKey(2),
 	}}
-	jobs, err := generator.buildJobs(t.TempDir(), servers, "configs", parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25})
+	jobs, err := generator.buildJobs(t.TempDir(), servers, parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25})
 	if err != nil {
 		t.Fatalf("buildJobs() error = %v", err)
 	}
@@ -312,7 +329,7 @@ func TestBuildJobsBoundsDirectorySegments(t *testing.T) {
 	multibyte := strings.Repeat("界", directoryMaxLength)
 	servers[0].Country = multibyte
 	servers[0].City = multibyte
-	jobs, err = generator.buildJobs(t.TempDir(), servers, "configs", parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25})
+	jobs, err = generator.buildJobs(t.TempDir(), servers, parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25})
 	if err != nil {
 		t.Fatalf("buildJobs() error = %v", err)
 	}
@@ -353,7 +370,7 @@ func TestBuildJobsUsesIPAndRejectsInvalidServer(t *testing.T) {
 	server := models.Server{
 		Name: "server", Hostname: "server.example.com", Station: "2001:db8::1", Country: "Country", City: "City", Combo: "standard", PublicKey: parserKey(2),
 	}
-	jobs, err := generator.buildJobs(t.TempDir(), []models.Server{server}, "configs", parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25, UseIP: true})
+	jobs, err := generator.buildJobs(t.TempDir(), []models.Server{server}, parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25, UseIP: true})
 	if err != nil {
 		t.Fatalf("buildJobs() error = %v", err)
 	}
@@ -361,14 +378,14 @@ func TestBuildJobsUsesIPAndRejectsInvalidServer(t *testing.T) {
 		t.Fatalf("configuration = %s", jobs[0].content)
 	}
 	server.PublicKey = "invalid"
-	if _, err := generator.buildJobs(t.TempDir(), []models.Server{server}, "configs", parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25}); err == nil {
+	if _, err := generator.buildJobs(t.TempDir(), []models.Server{server}, parserKey(1), models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25}); err == nil {
 		t.Fatal("buildJobs() accepted an invalid server key")
 	}
 }
 
 func TestWriteJobsParallelErrorsAndCancellation(t *testing.T) {
 	generator := NewGenerator(fakeServerClient{}, ui.NewConsoleManager(strings.NewReader(""), &bytes.Buffer{}))
-	if err := generator.writeJobsParallel(context.Background(), nil); err != nil {
+	if err := generator.writeJobsParallel(context.Background(), t.TempDir(), nil); err != nil {
 		t.Fatalf("writeJobsParallel(nil) error = %v", err)
 	}
 
@@ -377,7 +394,7 @@ func TestWriteJobsParallelErrorsAndCancellation(t *testing.T) {
 	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
-	if err := generator.writeJobsParallel(context.Background(), []fileJob{{path: filepath.Join(blocker, "child.conf"), content: []byte("x")}}); err == nil {
+	if err := generator.writeJobsParallel(context.Background(), root, []fileJob{{path: filepath.Join(blocker, "child.conf"), content: []byte("x")}}); err == nil {
 		t.Fatal("writeJobsParallel() accepted an invalid directory path")
 	}
 
@@ -385,13 +402,13 @@ func TestWriteJobsParallelErrorsAndCancellation(t *testing.T) {
 	if err := os.Mkdir(directoryPath, 0700); err != nil {
 		t.Fatalf("Mkdir() error = %v", err)
 	}
-	if err := generator.writeJobsParallel(context.Background(), []fileJob{{path: directoryPath, content: []byte("x")}}); err == nil {
+	if err := generator.writeJobsParallel(context.Background(), root, []fileJob{{path: directoryPath, content: []byte("x")}}); err == nil {
 		t.Fatal("writeJobsParallel() accepted a directory as a file")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := generator.writeJobsParallel(ctx, []fileJob{{path: filepath.Join(root, "cancelled.conf"), content: []byte("x")}}); !errors.Is(err, context.Canceled) {
+	if err := generator.writeJobsParallel(ctx, root, []fileJob{{path: filepath.Join(root, "cancelled.conf"), content: []byte("x")}}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("writeJobsParallel() error = %v", err)
 	}
 }
@@ -551,8 +568,159 @@ func TestWriteFileExclusiveDoesNotOverwrite(t *testing.T) {
 
 func TestWriteJobsParallelPropagatesOutputFailure(t *testing.T) {
 	generator := NewGenerator(fakeServerClient{}, ui.NewConsoleManager(strings.NewReader(""), generatorFailingWriter{}))
-	path := filepath.Join(t.TempDir(), "config.conf")
-	if err := generator.writeJobsParallel(context.Background(), []fileJob{{path: path, content: []byte("x")}}); err == nil || !strings.Contains(err.Error(), "console output") {
+	root := t.TempDir()
+	path := filepath.Join(root, "config.conf")
+	if err := generator.writeJobsParallel(context.Background(), root, []fileJob{{path: path, content: []byte("x")}}); err == nil || !strings.Contains(err.Error(), "console output") {
 		t.Fatalf("writeJobsParallel() error = %v", err)
+	}
+}
+
+func BenchmarkBuildJobs(b *testing.B) {
+	servers := make([]models.Server, 1000)
+	for index := range servers {
+		name := "us" + strconv.Itoa(index)
+		servers[index] = models.Server{Name: name, Hostname: name + ".example.com", Country: "United States", City: "New York", Combo: "standard", PublicKey: parserKey(2)}
+	}
+	generator := &Generator{}
+	key := parserKey(1)
+	prefs := models.UserPreferences{DNS: "1.1.1.1", Keepalive: 25}
+	for b.Loop() {
+		jobs, err := generator.buildJobs("output", servers, key, prefs)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(jobs) != 1001 {
+			b.Fatal(len(jobs))
+		}
+	}
+}
+
+func TestPrepareDirectoriesRejectsEscapesAndExistingParents(t *testing.T) {
+	root := t.TempDir()
+	jobs := []fileJob{{path: filepath.Join(root, "new", "config.conf")}, {path: filepath.Join(root, "..", "outside", "config.conf")}}
+	if err := prepareDirectories(t.Context(), root, jobs); err == nil || !strings.Contains(err.Error(), "escapes output root") {
+		t.Fatalf("prepareDirectories() = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "new")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected partial directory creation: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "new"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareDirectories(t.Context(), root, jobs[:1]); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing parent error = %v", err)
+	}
+}
+
+func TestBuildJobsKeepsDistinctBestLocationsAfterSanitizing(t *testing.T) {
+	generator := &Generator{}
+	first := models.Server{Name: "same", Hostname: "same.one.example", City: "A/B", Country: "Country", Combo: "standard", PublicKey: parserKey(2)}
+	second := first
+	second.Hostname = "same.two.example"
+	second.City = "A:B"
+	jobs, err := generator.buildJobs("root", []models.Server{first, second}, parserKey(1), models.UserPreferences{DNS: "1.1.1.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 4 || generator.Stats != (models.GenerationStats{Total: 2, Best: 2}) {
+		t.Fatalf("jobs = %d, stats = %+v", len(jobs), generator.Stats)
+	}
+	for i, name := range []string{"same.conf", "same_1.conf"} {
+		if jobs[i+2].path != filepath.Join("root", "best_configs", "standard", "country", "a_b", name) || !bytes.Equal(jobs[i].content, jobs[i+2].content) {
+			t.Fatalf("incorrect best job %d at %s", i, jobs[i+2].path)
+		}
+	}
+}
+
+type failingStatusWriter string
+
+func (w failingStatusWriter) Write(content []byte) (int, error) {
+	if bytes.Contains(content, []byte(w)) {
+		return 0, errors.New("write failed")
+	}
+	return len(content), nil
+}
+
+func TestProcessPropagatesStatusErrorsAndRespectsCommit(t *testing.T) {
+	for _, status := range []string{"Fetched server data", "Location unavailable", "Processing dataset", "Dataset processed", "Preparing file system", "File system prepared", "Configuration files written"} {
+		t.Run(status, func(t *testing.T) {
+			generator := NewGenerator(fakeServerClient{
+				servers: []models.RawServer{rawServer("us1.example.com", 10, 1, 1, constants.GroupStandardID)},
+				geoErr:  errors.New("unavailable"),
+			}, ui.NewConsoleManager(strings.NewReader(""), failingStatusWriter(status)))
+			generator.workingDir = t.TempDir()
+			_, err := generator.Process(t.Context(), parserKey(1), models.UserPreferences{DNS: "1.1.1.1"})
+			if err == nil || !strings.Contains(err.Error(), "console output") {
+				t.Fatalf("Process() error = %v", err)
+			}
+			entries, err := os.ReadDir(generator.workingDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status == "Configuration files written" {
+				if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "nordvpn_configs_") {
+					t.Fatalf("committed output = %v", entries)
+				}
+			} else if len(entries) != 0 {
+				t.Fatalf("uncommitted output = %v", entries)
+			}
+		})
+	}
+}
+
+func TestProcessEmptyCatalogCancelsAndJoinsGeo(t *testing.T) {
+	cancelled := make(chan struct{})
+	generator := NewGenerator(blockingGeoClient{cancelled: cancelled}, ui.NewConsoleManager(strings.NewReader(""), &bytes.Buffer{}))
+	_, err := generator.Process(t.Context(), parserKey(1), models.UserPreferences{DNS: "1.1.1.1"})
+	if err == nil || err.Error() != "server data was empty" {
+		t.Fatalf("Process() = %v", err)
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("geolocation still running")
+	}
+}
+
+type cancelOnStatus struct {
+	status string
+	cancel context.CancelFunc
+}
+
+func (writer cancelOnStatus) Write(content []byte) (int, error) {
+	if bytes.Contains(content, []byte(writer.status)) {
+		writer.cancel()
+	}
+	return len(content), nil
+}
+
+func TestProcessCancellationCleansPendingOutput(t *testing.T) {
+	for _, status := range []string{"Fetching data", "Processing dataset", "Preparing file system", "File system prepared"} {
+		t.Run(status, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			generator := NewGenerator(fakeServerClient{
+				servers: []models.RawServer{rawServer("us1.example.com", 10, 1, 1, constants.GroupStandardID)},
+			}, ui.NewConsoleManager(strings.NewReader(""), cancelOnStatus{status: status, cancel: cancel}))
+			generator.workingDir = t.TempDir()
+			if _, err := generator.Process(ctx, parserKey(1), models.UserPreferences{DNS: "1.1.1.1"}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Process() = %v", err)
+			}
+			if entries, err := os.ReadDir(generator.workingDir); err != nil || len(entries) != 0 {
+				t.Fatalf("pending output = %v, error = %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestProcessResolvesRelativeWorkingDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	first := rawServer("us1.example.com", 10, 1, 1, constants.GroupStandardID)
+	second := rawServer("us2.example.com", 20, 1, 1, constants.GroupStandardID)
+	second.Locations[0].Country.City.Name = "Other"
+	generator := NewGenerator(fakeServerClient{servers: []models.RawServer{first, second}}, ui.NewConsoleManager(strings.NewReader(""), &bytes.Buffer{}))
+	path, err := generator.Process(t.Context(), parserKey(1), models.UserPreferences{DNS: "1.1.1.1"})
+	if err != nil || !filepath.IsAbs(path) || generator.Stats.Best != 2 {
+		t.Fatalf("Process() = %q, %+v, %v", path, generator.Stats, err)
 	}
 }

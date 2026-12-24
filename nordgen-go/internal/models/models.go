@@ -2,11 +2,11 @@ package models
 
 import (
 	"fmt"
-	"net/netip"
-	"strings"
+
+	"nordgen/internal/wireguard"
 )
 
-const MaxKeepalive = 65535
+const MaxKeepalive = wireguard.MaxKeepalive
 
 type Coordinates struct {
 	Latitude  float64
@@ -34,7 +34,7 @@ type UserPreferences struct {
 }
 
 func (p UserPreferences) Validate() error {
-	if _, err := netip.ParseAddr(strings.TrimSpace(p.DNS)); err != nil {
+	if _, err := wireguard.ParseAddress(p.DNS); err != nil {
 		return fmt.Errorf("DNS must be a valid IPv4 or IPv6 address")
 	}
 	if p.Keepalive < 0 || p.Keepalive > MaxKeepalive {

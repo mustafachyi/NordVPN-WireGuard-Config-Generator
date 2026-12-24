@@ -49,6 +49,8 @@ def test_parse_servers_requires_valid_ip_when_requested(server_factory) -> None:
     server = server_factory()
     server["station"] = "not-an-ip"
     assert parse_servers([server], None, (), False, True) == []
+    server["station"] = "fe80::1%bad\nzone"
+    assert parse_servers([server], None, (), False, True) == []
     server["station"] = "2001:0db8::1"
     parsed = parse_servers([server], None, (), False, True)
     assert parsed[0].station == "2001:db8::1"
@@ -57,6 +59,14 @@ def test_parse_servers_requires_valid_ip_when_requested(server_factory) -> None:
 def test_parse_servers_rejects_malformed_records(server_factory) -> None:
     cases: list[object] = [None, [], {"load": 10}]
     mutations = [
+        lambda server: server.update({1: "invalid"}),
+        lambda server: server.update(hostname=None),
+        lambda server: server.update(hostname=".example.com"),
+        lambda server: server.update(locations=[None]),
+        lambda server: server["locations"][0].update(country=None),
+        lambda server: server["locations"][0]["country"].update(city=None),
+        lambda server: server["technologies"][0]["metadata"][0].update(value="  "),
+        lambda server: server["locations"][0].update(latitude=10**400),
         lambda server: server.update(load=-1),
         lambda server: server.update(load=101),
         lambda server: server.update(load=True),
@@ -89,3 +99,10 @@ def test_distance_and_coordinate_validation() -> None:
     assert valid_coordinates(90, 180)
     for latitude, longitude in [(math.nan, 0), (math.inf, 0), (91, 0), (0, 181)]:
         assert not valid_coordinates(latitude, longitude)
+
+
+def test_missing_station_only_disqualifies_ip_endpoints(server_factory) -> None:
+    record = server_factory()
+    del record["station"]
+    assert parse_servers([record], None, (), False, True) == []
+    assert parse_servers([record], None, (), False, False)[0].station == ""

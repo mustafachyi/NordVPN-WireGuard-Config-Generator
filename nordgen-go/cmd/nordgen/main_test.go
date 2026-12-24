@@ -6,16 +6,52 @@ import (
 	"encoding/base64"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"nordgen/internal/client"
 	"nordgen/internal/constants"
 	"nordgen/internal/models"
 	"nordgen/internal/ui"
 )
+
+func TestMain(m *testing.M) {
+	if len(os.Args) == 3 && os.Args[1] == "--nordgen-test-process" {
+		os.Args = os.Args[1:]
+		main()
+	}
+	os.Exit(m.Run())
+}
+
+func TestCLIProcess(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		arg    string
+		status int
+		want   string
+	}{
+		{"help", 0, "USAGE:"},
+		{"generate", 1, "input ended before a value was read"},
+		{"unknown", 2, "unknown command: unknown"},
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		cmd := exec.CommandContext(ctx, executable, "--nordgen-test-process", test.arg)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		output, err := cmd.Output()
+		cancel()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != test.status || !bytes.Contains(output, []byte(test.want)) || stderr.Len() != 0 {
+			t.Errorf("%s: state %v, error %v, stdout %q, stderr %q", test.arg, cmd.ProcessState, err, output, stderr.String())
+		}
+	}
+}
 
 type fakeNordAPI struct {
 	key         string
@@ -93,11 +129,55 @@ func TestResolveCommand(t *testing.T) {
 	}
 }
 
-func TestNormalizeGroupArgs(t *testing.T) {
-	input := []string{"-g", "standard", "p2p", "-d", "1.1.1.1", "--group=onion"}
-	want := []string{"-g", "standard", "-g", "p2p", "-d", "1.1.1.1", "--group=onion"}
-	if actual := normalizeGroupArgs(input); !reflect.DeepEqual(actual, want) {
-		t.Fatalf("normalizeGroupArgs() = %v, want %v", actual, want)
+func TestParseGroupListsAndAttachedOptions(t *testing.T) {
+	options, err := parseGenerateOptions([]string{"-g", "standard", "p2p", "-d", "1.1.1.1", "--group=onion", "-iek010", "-gSTANDARD"})
+	want := []string{constants.GroupStandardID, constants.GroupP2PID, constants.GroupOnionID}
+	if err != nil || !reflect.DeepEqual(options.prefs.Groups, want) || options.prefs.Keepalive != 10 || !options.prefs.ExcludeDedicated || !options.prefs.UseIP {
+		t.Fatalf("options = %+v, error = %v", options, err)
+	}
+	if token, err := parseGetKeyOptions([]string{"-tabc"}); err != nil || token != "abc" {
+		t.Fatalf("token = %q, err = %v", token, err)
+	}
+}
+
+func TestUsageTokenRedaction(t *testing.T) {
+	token := strings.Repeat("aB", 32)
+	for _, args := range [][]string{{"--tokn", token}, {token}, {"get-key", "--tokn", token}, {"--group", token}, {"--unknown=" + token}, {"-k", token}, {"generate", "--", token + token}} {
+		var output bytes.Buffer
+		code := run(context.Background(), args, strings.NewReader(""), &output)
+		if code != 2 || strings.Contains(output.String(), token) || !strings.Contains(output.String(), "[redacted]") {
+			t.Errorf("usage code = %d, redaction failed", code)
+		}
+	}
+}
+
+func TestArgumentErrors(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--ip=false"}, "argument -i/--ip: ignored explicit argument 'false'"},
+		{[]string{"-k", "0x10"}, "argument -k/--keepalive: invalid int value: '0x10'"},
+		{[]string{"-g", "-i"}, "argument -g/--group: expected at least one argument"},
+		{[]string{"-t", "--dns"}, "argument -t/--token: expected one argument"},
+		{[]string{"-d"}, "argument -d/--dns: expected one argument"},
+		{[]string{"-k"}, "argument -k/--keepalive: expected one argument"},
+		{[]string{"--unknown", "extra"}, "unrecognized arguments: --unknown extra"},
+		{[]string{"-iex=abc"}, "unrecognized arguments: -x=abc"},
+		{[]string{"-g", "ONİON"}, "unknown server group \"ONİON\""},
+		{[]string{"--"}, "unrecognized arguments: --"},
+		{[]string{"-k", "-1"}, "keepalive must be between 0 and 65535 seconds"},
+	} {
+		if _, err := parseGenerateOptions(test.args); err == nil || err.Error() != test.want {
+			t.Errorf("parseGenerateOptions(%v) = %v, want %s", test.args, err, test.want)
+		}
+	}
+}
+
+func TestCancellationOutputFailure(t *testing.T) {
+	manager := ui.NewConsoleManager(strings.NewReader(""), mainFailingWriter{})
+	if code := handleRuntimeError(manager, context.Canceled, false); code != 1 {
+		t.Fatalf("cancellation with failed output = %d", code)
 	}
 }
 
@@ -339,12 +419,16 @@ func (mainFailingWriter) Write([]byte) (int, error) {
 
 type mainPatternFailWriter struct {
 	reject string
+	skip   int
 	buffer bytes.Buffer
 }
 
 func (writer *mainPatternFailWriter) Write(value []byte) (int, error) {
 	if strings.Contains(string(value), writer.reject) {
-		return 0, errors.New("write failed")
+		if writer.skip == 0 {
+			return 0, errors.New("write failed")
+		}
+		writer.skip--
 	}
 	return writer.buffer.Write(value)
 }
@@ -355,6 +439,7 @@ func TestRunAndCommandsRejectOutputFailure(t *testing.T) {
 		{"unknown"},
 		{"get-key", "--unknown"},
 		{"generate", "--unknown"},
+		{"generate"},
 	} {
 		if code := run(context.Background(), args, strings.NewReader(""), mainFailingWriter{}); code != 1 {
 			t.Errorf("run(%v) exit code = %d, want 1", args, code)
@@ -364,6 +449,38 @@ func TestRunAndCommandsRejectOutputFailure(t *testing.T) {
 	manager := ui.NewConsoleManager(strings.NewReader(""), mainFailingWriter{})
 	if code := runGetKey(context.Background(), manager, fakeNordAPI{key: mainTestKey(1)}, strings.Repeat("a", 64)); code != 1 {
 		t.Fatalf("runGetKey() exit code = %d, want 1", code)
+	}
+}
+
+func TestValidationDisplayFailure(t *testing.T) {
+	for _, test := range []struct {
+		reject string
+		skip   int
+	}{
+		{"\r\033[K", 1},
+		{"Token validated", 0},
+	} {
+		writer := &mainPatternFailWriter{reject: test.reject, skip: test.skip}
+		manager := ui.NewConsoleManager(strings.NewReader(""), ui.TerminalOutput{Writer: writer, Width: 80})
+		key, err := resolvePrivateKey(t.Context(), manager, fakeNordAPI{key: mainTestKey(1)}, strings.Repeat("a", 64))
+		if key != "" || err == nil || manager.Err() == nil || !errors.Is(err, manager.Err()) {
+			t.Errorf("display failure at %q: key returned %t, error %v", test.reject, key != "", err)
+		}
+	}
+}
+
+func TestGenerateAbortsWhenClearingPreferencesFails(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writer := &mainPatternFailWriter{reject: "\033[2J", skip: 1}
+	manager := ui.NewConsoleManager(strings.NewReader(strings.Repeat("a", 64)+"\n\n\n\n\n"), ui.TerminalOutput{Writer: writer, Width: 80})
+	options := generateOptions{prefs: models.UserPreferences{DNS: defaultDNS, Keepalive: 25}}
+	api := fakeNordAPI{key: mainTestKey(1), servers: []models.RawServer{mainTestServer()}}
+	code := runGenerate(t.Context(), manager, api, options)
+	if code != 1 || manager.Err() == nil || !strings.Contains(writer.buffer.String(), "Exclude dedicated IP servers?") {
+		t.Fatalf("exit %d, error %v, output %q", code, manager.Err(), writer.buffer.String())
+	}
+	if files, err := os.ReadDir("."); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected output %v, error %v", files, err)
 	}
 }
 
@@ -422,5 +539,23 @@ func TestSuccessfulExitReportsStoredOutputFailure(t *testing.T) {
 	manager = ui.NewConsoleManager(strings.NewReader(""), &bytes.Buffer{})
 	if code := successfulExit(manager); code != 0 {
 		t.Fatalf("successfulExit() = %d, want 0", code)
+	}
+}
+
+func BenchmarkParseGenerateOptions(b *testing.B) {
+	args := []string{"-t", strings.Repeat("a", 64), "-g", "standard", "p2p", "-k", "25", "-i", "-e", "-d", "1.1.1.1"}
+	for b.Loop() {
+		if _, err := parseGenerateOptions(args); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkValidateToken(b *testing.B) {
+	token := strings.Repeat("a", 64)
+	for b.Loop() {
+		if _, err := validateToken(token); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

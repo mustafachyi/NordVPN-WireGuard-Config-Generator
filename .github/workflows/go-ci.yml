@@ -58,7 +58,12 @@ jobs:
           git diff --exit-code -- go.mod go.sum
 
       - name: Verify formatting
-        run: test -z "$(gofmt -l .)"
+        run: |
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
 
       - name: Run static analysis
         run: go vet ./...
@@ -66,10 +71,17 @@ jobs:
       - name: Run tests with race detection and coverage
         run: go test -race -shuffle=on -count=1 -covermode=atomic -coverprofile=coverage.out ./...
 
-      - name: Report and enforce coverage
+      - &coverage
+        name: Report and enforce coverage
+        shell: bash
         run: |
           go tool cover -func=coverage.out
-          go tool cover -func=coverage.out | awk 'BEGIN { found=0 } /^total:/ { found=1; gsub(/%/, "", $3); if ($3 + 0 < 90) exit 1 } END { if (!found) exit 1 }'
+          awk '
+            NR == 1 { if ($0 != "mode: atomic") exit 1; next }
+            $3 == 0 { print "Uncovered:", $0; missed += $2 }
+            { statements += $2 }
+            END { if (!statements || missed) exit 1 }
+          ' coverage.out
 
       - name: Build CLI
         run: go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" ./cmd/nordgen
@@ -109,8 +121,11 @@ jobs:
       - name: Verify dependencies
         run: go mod verify
 
-      - name: Run tests
-        run: go test -count=1 ./...
+      - name: Run tests with coverage
+        shell: bash
+        run: go test -shuffle=on -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+
+      - *coverage
 
       - name: Build CLI
         run: go build -buildvcs=false -trimpath -ldflags="-s -w -buildid=" ./cmd/nordgen

@@ -2,118 +2,130 @@ package wireguard
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"nordgen/internal/textutil"
 )
 
 const (
+	MaxKeepalive              = 65535
 	endpointPort              = 51820
 	wireGuardKeyEncodedLength = 44
 )
 
+var (
+	errInvalidKey      = errors.New("key must be a base64-encoded 32-byte value")
+	errInvalidHostname = errors.New("endpoint hostname is invalid")
+)
+
 func ValidateKey(value string) error {
 	if len(value) != wireGuardKeyEncodedLength || value[wireGuardKeyEncodedLength-1] != '=' {
-		return fmt.Errorf("key must be a base64-encoded 32-byte value")
+		return errInvalidKey
 	}
-
-	for index := 0; index < wireGuardKeyEncodedLength-1; index++ {
-		character := value[index]
-		if (character >= 'A' && character <= 'Z') ||
-			(character >= 'a' && character <= 'z') ||
-			(character >= '0' && character <= '9') ||
-			character == '+' || character == '/' {
-			continue
-		}
-		return fmt.Errorf("key must be a base64-encoded 32-byte value")
-	}
-
-	decoded, err := base64.StdEncoding.DecodeString(value)
-	if err != nil || len(decoded) != 32 {
-		return fmt.Errorf("key must be a base64-encoded 32-byte value")
+	var decoded [32]byte
+	if n, err := base64.StdEncoding.Decode(decoded[:], []byte(value)); err != nil || n != len(decoded) {
+		return errInvalidKey
 	}
 	return nil
+}
+
+func ParseAddress(value string) (netip.Addr, error) {
+	return parseAddress(textutil.TrimSpace(value))
+}
+
+func parseAddress(value string) (netip.Addr, error) {
+	address, err := netip.ParseAddr(value)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	zone := address.Zone()
+	for i := range len(zone) {
+		if !isAlphanumeric(zone[i]) && zone[i] != '-' && zone[i] != '.' && zone[i] != '_' {
+			return netip.Addr{}, errors.New("invalid IPv6 scope identifier")
+		}
+	}
+	return address, nil
+}
+
+func isAlphanumeric(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 func ValidateEndpoint(value string) error {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return fmt.Errorf("endpoint is empty")
-	}
-	if strings.ContainsAny(value, "\r\n\t ") {
-		return fmt.Errorf("endpoint contains whitespace")
-	}
-	if _, err := netip.ParseAddr(value); err == nil {
-		return nil
-	}
-	if len(value) > 253 || strings.HasSuffix(value, ".") {
-		return fmt.Errorf("endpoint hostname is invalid")
-	}
-	labels := strings.Split(value, ".")
-	if len(labels) < 2 {
-		return fmt.Errorf("endpoint hostname is invalid")
-	}
-	for _, label := range labels {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return fmt.Errorf("endpoint hostname is invalid")
-		}
-		for index := 0; index < len(label); index++ {
-			character := label[index]
-			if (character >= 'a' && character <= 'z') ||
-				(character >= 'A' && character <= 'Z') ||
-				(character >= '0' && character <= '9') ||
-				character == '-' {
-				continue
-			}
-			return fmt.Errorf("endpoint hostname is invalid")
-		}
-	}
-	return nil
+	_, err := formatEndpoint(value)
+	return err
 }
 
-func BuildConfig(privateKey, publicKey, endpoint, dns string, keepalive int) ([]byte, error) {
+func formatEndpoint(value string) (string, error) {
+	value = textutil.TrimSpace(value)
+	if value == "" {
+		return "", errors.New("endpoint is empty")
+	}
+	if strings.Contains(value, ":") {
+		address, err := parseAddress(value)
+		if err != nil {
+			return "", errors.New("endpoint IPv6 address is invalid")
+		}
+		return "[" + address.String() + "]", nil
+	}
+	if len(value) > 253 || !strings.Contains(value, ".") {
+		return "", errInvalidHostname
+	}
+	for label := range strings.SplitSeq(value, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", errInvalidHostname
+		}
+		for i := range len(label) {
+			if !isAlphanumeric(label[i]) && label[i] != '-' {
+				return "", errInvalidHostname
+			}
+		}
+	}
+	return value, nil
+}
+
+type ConfigTemplate struct {
+	prefix string
+	suffix string
+}
+
+func NewConfigTemplate(privateKey, dns string, keepalive int) (*ConfigTemplate, error) {
 	if err := ValidateKey(privateKey); err != nil {
 		return nil, fmt.Errorf("invalid private key: %w", err)
 	}
+	dnsAddr, err := ParseAddress(dns)
+	if err != nil {
+		return nil, errors.New("invalid DNS address")
+	}
+	if keepalive < 0 || keepalive > MaxKeepalive {
+		return nil, fmt.Errorf("keepalive must be between 0 and %d seconds", MaxKeepalive)
+	}
+	return &ConfigTemplate{
+		prefix: "[Interface]\nPrivateKey = " + privateKey +
+			"\nAddress = 10.5.0.2/16\nDNS = " + dnsAddr.String() + "\n\n[Peer]\nPublicKey = ",
+		suffix: ":" + strconv.Itoa(endpointPort) + "\nPersistentKeepalive = " + strconv.Itoa(keepalive) + "\n",
+	}, nil
+}
+
+func (t *ConfigTemplate) Render(publicKey, endpoint string) ([]byte, error) {
 	if err := ValidateKey(publicKey); err != nil {
 		return nil, fmt.Errorf("invalid public key: %w", err)
 	}
-	endpoint = strings.TrimSpace(endpoint)
-	if err := ValidateEndpoint(endpoint); err != nil {
+	host, err := formatEndpoint(endpoint)
+	if err != nil {
 		return nil, fmt.Errorf("invalid endpoint: %w", err)
 	}
-	dnsAddr, err := netip.ParseAddr(strings.TrimSpace(dns))
+	return []byte(t.prefix + publicKey + "\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = " + host + t.suffix), nil
+}
+
+func BuildConfig(privateKey, publicKey, endpoint, dns string, keepalive int) ([]byte, error) {
+	template, err := NewConfigTemplate(privateKey, dns, keepalive)
 	if err != nil {
-		return nil, fmt.Errorf("invalid DNS address")
+		return nil, err
 	}
-	if keepalive < 0 || keepalive > 65535 {
-		return nil, fmt.Errorf("keepalive must be between 0 and 65535 seconds")
-	}
-
-	host := endpoint
-	if addr, parseErr := netip.ParseAddr(endpoint); parseErr == nil {
-		host = addr.String()
-		if addr.Is6() {
-			host = "[" + host + "]"
-		}
-	}
-
-	var builder strings.Builder
-	builder.Grow(256)
-	builder.WriteString("[Interface]\nPrivateKey = ")
-	builder.WriteString(privateKey)
-	builder.WriteString("\nAddress = 10.5.0.2/16\nDNS = ")
-	builder.WriteString(dnsAddr.String())
-	builder.WriteString("\n\n[Peer]\nPublicKey = ")
-	builder.WriteString(publicKey)
-	builder.WriteString("\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = ")
-	builder.WriteString(host)
-	builder.WriteByte(':')
-	builder.WriteString(strconv.Itoa(endpointPort))
-	builder.WriteString("\nPersistentKeepalive = ")
-	builder.WriteString(strconv.Itoa(keepalive))
-	builder.WriteByte('\n')
-
-	return []byte(builder.String()), nil
+	return template.Render(publicKey, endpoint)
 }

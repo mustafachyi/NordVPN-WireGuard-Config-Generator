@@ -1,6 +1,5 @@
 from collections.abc import Iterable, Mapping, Sequence
-from ipaddress import ip_address
-from math import asin, cos, isfinite, pi, sin, sqrt
+from math import asin, cos, pi, sin, sqrt
 
 from .constants import (
     GROUP_DEDICATED_ID,
@@ -10,6 +9,7 @@ from .constants import (
 from .models import Coordinates, Server
 from .wireguard import (
     WireGuardValueError,
+    parse_address,
     validate_endpoint,
     validate_key,
 )
@@ -21,12 +21,7 @@ def valid_coordinates(
     latitude: float,
     longitude: float,
 ) -> bool:
-    return (
-        isfinite(latitude)
-        and isfinite(longitude)
-        and -90 <= latitude <= 90
-        and -180 <= longitude <= 180
-    )
+    return -90 <= latitude <= 90 and -180 <= longitude <= 180
 
 
 def calculate_distance(
@@ -85,6 +80,33 @@ def parse_servers(
         if not locations:
             continue
 
+        group_values = _sequence(raw.get("groups")) or ()
+        group_ids: set[str] = set()
+
+        for group_value in group_values:
+            group = _mapping(group_value)
+            if group is None:
+                continue
+
+            identifier = group.get("identifier")
+            if (
+                not isinstance(
+                    identifier,
+                    str,
+                )
+                or identifier not in TYPE_GROUPS
+            ):
+                continue
+
+            group_ids.add(identifier)
+
+        if (
+            not group_ids
+            or (exclude_dedicated and GROUP_DEDICATED_ID in group_ids)
+            or not required.issubset(group_ids)
+        ):
+            continue
+
         hostname_value = raw.get("hostname")
         if not isinstance(
             hostname_value,
@@ -108,40 +130,9 @@ def parse_servers(
         station = station_value.strip()
         if use_ip:
             try:
-                station = ip_address(station).compressed
+                station = parse_address(station).compressed
             except ValueError:
                 continue
-
-        group_values = _sequence(raw.get("groups")) or ()
-        group_ids: set[str] = set()
-        has_dedicated = False
-
-        for group_value in group_values:
-            group = _mapping(group_value)
-            if group is None:
-                continue
-
-            identifier = group.get("identifier")
-            if (
-                not isinstance(
-                    identifier,
-                    str,
-                )
-                or identifier not in TYPE_GROUPS
-            ):
-                continue
-
-            group_ids.add(identifier)
-
-            if identifier == GROUP_DEDICATED_ID:
-                has_dedicated = True
-
-        if (
-            not group_ids
-            or (exclude_dedicated and has_dedicated)
-            or not required.issubset(group_ids)
-        ):
-            continue
 
         public_key = _find_public_key(_sequence(raw.get("technologies")) or ())
         try:
@@ -191,8 +182,6 @@ def parse_servers(
             ".",
             1,
         )[0]
-        if not name:
-            continue
 
         distance = 0.0
         if observer is not None:
@@ -226,11 +215,12 @@ def parse_servers(
 def _mapping(
     value: object,
 ) -> Mapping[str, object] | None:
-    if not isinstance(value, Mapping):
+    if not isinstance(value, (dict, Mapping)):
         return None
 
-    if not all(isinstance(key, str) for key in value):
-        return None
+    for key in value:
+        if not isinstance(key, str):
+            return None
 
     return value
 
@@ -238,13 +228,7 @@ def _mapping(
 def _sequence(
     value: object,
 ) -> Sequence[object] | None:
-    if isinstance(
-        value,
-        str | bytes | bytearray,
-    ) or not isinstance(
-        value,
-        Sequence,
-    ):
+    if not isinstance(value, (list, Sequence)) or isinstance(value, (str, bytes, bytearray)):
         return None
 
     return value
@@ -259,7 +243,7 @@ def _number(
     ):
         return None
 
-    return float(value)
+    return value
 
 
 def _find_public_key(
@@ -278,7 +262,7 @@ def _find_public_key(
                 continue
 
             value = metadata.get("value")
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+            if isinstance(value, str) and (key := value.strip()):
+                return key
 
     return ""

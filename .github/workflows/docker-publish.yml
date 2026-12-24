@@ -15,8 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Require main branch
-        if: github.ref != 'refs/heads/main'
-        run: exit 1
+        run: test "$GITHUB_REF" = "refs/heads/main"
 
   verify:
     needs: validate-ref

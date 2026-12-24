@@ -1,6 +1,7 @@
 import ctypes
 import os
 from ctypes import wintypes
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ SE_DACL_PROTECTED = 0x1000
 ACCESS_ALLOWED_ACE_TYPE = 0x00
 OBJECT_INHERIT_ACE = 0x01
 CONTAINER_INHERIT_ACE = 0x02
+INHERITED_ACE = 0x10
 FILE_ALL_ACCESS = 0x001F01FF
 
 
@@ -227,17 +229,28 @@ def _current_user_sid(
             kernel32.CloseHandle(token)
 
 
-def test_secure_windows_path_applies_current_user_only_protected_dacl(
+async def test_secure_windows_path_applies_current_user_only_protected_dacl(
     tmp_path: Path,
 ) -> None:
+    from nord_config_generator.client import NordClient
+    from nord_config_generator.generator import FileJob, Generator
     from nord_config_generator.permissions_windows import (
         secure_windows_path,
     )
+    from nord_config_generator.ui import ConsoleManager
 
     path = tmp_path / "secure-output"
     path.mkdir()
     secure_windows_path(path)
+    config = path / "configs" / "group" / "server.conf"
+    generator = Generator(NordClient(), ConsoleManager(StringIO(), StringIO()))
+    await generator._write_jobs(path, [FileJob(config, b"test")])
+    _assert_current_user_access(path, protected=True)
+    _assert_current_user_access(config.parent, protected=False)
+    _assert_current_user_access(config, protected=False)
 
+
+def _assert_current_user_access(path: Path, *, protected: bool) -> None:
     (
         advapi32,
         kernel32,
@@ -270,7 +283,7 @@ def test_secure_windows_path_applies_current_user_only_protected_dacl(
             ctypes.byref(control),
             ctypes.byref(revision),
         )
-        assert control.value & SE_DACL_PROTECTED
+        assert bool(control.value & SE_DACL_PROTECTED) == protected
 
         acl = ctypes.cast(
             dacl,
@@ -291,7 +304,10 @@ def test_secure_windows_path_applies_current_user_only_protected_dacl(
         ).contents
 
         assert ace.header.ace_type == ACCESS_ALLOWED_ACE_TYPE
-        assert ace.header.ace_flags == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+        expected_flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE if path.is_dir() else 0
+        if not protected:
+            expected_flags |= INHERITED_ACE
+        assert ace.header.ace_flags == expected_flags
         assert ace.mask == FILE_ALL_ACCESS
 
         ace_sid = ctypes.c_void_p(ctypes.addressof(ace) + AccessAllowedAce.sid_start.offset)

@@ -8,7 +8,7 @@ It can:
 - Generate configurations for valid WireGuard-enabled servers.
 - Filter servers by supported group.
 - Use hostnames or IP addresses as endpoints.
-- Select a best-ranked server for each group, country, and city.
+- Select a best-ranked server for each group combination, country, and city.
 - Run interactively or through explicit command-line options.
 
 ## Requirements
@@ -123,7 +123,7 @@ The Dedicated IP group cannot be required while `--exclude-dedicated` is enabled
 Generate using default preferences and an explicit token:
 
 ````bash
-nordgen --token <YOUR_TOKEN>
+nordgen --token <TOKEN>
 ````
 
 Use Cloudflare DNS and a 15-second keepalive:
@@ -147,7 +147,7 @@ nordgen --ip
 Retrieve the private key with an explicit token:
 
 ````bash
-nordgen get-key --token <YOUR_TOKEN>
+nordgen get-key --token <TOKEN>
 ````
 
 ## Server Processing
@@ -211,7 +211,7 @@ The final nine digits represent nanoseconds.
 
 The `configs/` tree contains every valid matching server after hostname deduplication.
 
-The `best_configs/` tree contains the selected server for each group, country, and city.
+The `best_configs/` tree contains the selected server for each group combination, country, and city.
 
 Names are normalized for filesystem compatibility. Invalid path characters are replaced, reserved Windows names are prefixed, long names are shortened, and collisions receive numeric suffixes.
 
@@ -240,6 +240,8 @@ Endpoint = <server>:51820
 PersistentKeepalive = 25
 ````
 
+IPv6 scope identifiers may contain ASCII letters, digits, underscores, periods, and hyphens.
+
 IPv6 endpoints are enclosed in brackets automatically:
 
 ````ini
@@ -257,14 +259,14 @@ NordGen does not overwrite:
 - Existing configuration files
 - An existing final output directory
 
-Temporary output is removed when generation fails before completion.
+NordGen attempts to remove temporary output when generation fails before completion.
 
 On POSIX systems:
 
 - Output directories request mode `0700`.
 - Configuration files request mode `0600`.
 
-The operating-system umask may make those permissions more restrictive.
+The operating-system umask may make file permissions more restrictive.
 
 On Windows, the output root receives a protected access-control list for the current user, with inheritance enabled for generated contents.
 

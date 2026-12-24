@@ -2,6 +2,7 @@ package generator
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -28,7 +29,7 @@ type serverConformanceFixture struct {
 	RequiredGroups   []string                    `json:"required_groups"`
 	ExcludeDedicated bool                        `json:"exclude_dedicated"`
 	UseIP            bool                        `json:"use_ip"`
-	Records          []json.RawMessage           `json:"records"`
+	Records          []jsontext.Value            `json:"records"`
 	Expected         []conformanceExpectedServer `json:"expected"`
 }
 

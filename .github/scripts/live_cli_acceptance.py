@@ -736,7 +736,8 @@ def parse_endpoint(
     value: str,
     path: Path,
 ) -> None:
-    if value.startswith("["):
+    bracketed = value.startswith("[")
+    if bracketed:
         closing = value.find("]:")
         if closing < 0:
             raise VerificationError(f"invalid bracketed endpoint in {path}")
@@ -751,7 +752,12 @@ def parse_endpoint(
         raise VerificationError(f"unexpected endpoint port in {path}")
 
     try:
-        ipaddress.ip_address(host)
+        if bracketed:
+            scope = ipaddress.IPv6Address(host).scope_id
+            if scope is not None and not re.fullmatch(r"[\w.-]+", scope, re.ASCII):
+                raise VerificationError(f"invalid endpoint scope in {path}")
+        else:
+            ipaddress.IPv4Address(host)
     except ValueError as error:
         raise VerificationError(f"endpoint is not an IP address in {path}") from error
 

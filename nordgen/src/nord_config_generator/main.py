@@ -17,7 +17,7 @@ from .ui import ConsoleManager, ConsoleOutputError, InputTooLongError
 from .wireguard import WireGuardValueError, validate_key
 
 DEFAULT_DNS = "103.86.96.100"
-_TOKEN_PATTERN = re.compile(r"[0-9a-fA-F]{64}\Z")
+_TOKEN_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 
 _HELP = """USAGE:
   nordgen [options]
@@ -42,9 +42,9 @@ GET-KEY OPTIONS:
   -t, --token              NordVPN access token
 
 EXAMPLES:
-  nordgen -t <your-token>
+  nordgen -t <token>
   nordgen -d 1.1.1.1 -k 15 -g standard p2p
-  nordgen get-key -t <your-token>
+  nordgen get-key -t <token>
 
 """
 
@@ -61,7 +61,8 @@ ClientFactory = Callable[[], AbstractAsyncContextManager[NordAPI]]
 
 
 class UsageError(ValueError):
-    pass
+    def __init__(self, message: str) -> None:
+        super().__init__(_TOKEN_PATTERN.sub("[redacted]", message))
 
 
 class QuietArgumentParser(argparse.ArgumentParser):
@@ -219,9 +220,6 @@ async def run_generate(
             ui.clear()
             preferences = ui.prompt_preferences(preferences, options.provided)
             ui.clear()
-        preferences.validate()
-        if preferences.exclude_dedicated and GROUP_DEDICATED_ID in preferences.groups:
-            raise ValueError("cannot require the dedicated group while excluding dedicated servers")
 
         generator = Generator(client, ui)
         started_at = time.monotonic()
@@ -283,10 +281,8 @@ async def run(
             return 2
 
         async with client_factory() as client:
-            if command == "get-key":
-                return await run_get_key(ui, client, str(parsed))
-            if not isinstance(parsed, GenerateOptions):
-                raise TypeError("generate options were not parsed")
+            if isinstance(parsed, str):
+                return await run_get_key(ui, client, parsed)
             return await run_generate(ui, client, parsed)
     except asyncio.CancelledError:
         return _handle_runtime_error(ui, asyncio.CancelledError(), False)

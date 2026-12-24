@@ -5,15 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"nordgen/internal/models"
+	"nordgen/internal/textutil"
+	"nordgen/internal/wireguard"
 
 	"golang.org/x/term"
 )
@@ -30,12 +32,18 @@ var (
 	ErrInputTooLong = errors.New("input exceeded maximum length")
 )
 
+type TerminalOutput struct {
+	io.Writer
+	Width int
+}
+
 type ConsoleManager struct {
 	reader         *bufio.Reader
 	inputFile      *os.File
 	output         io.Writer
 	inputTerminal  bool
 	outputTerminal bool
+	width          int
 	outputMutex    sync.Mutex
 	outputErr      error
 	spinnerActive  atomic.Bool
@@ -58,8 +66,20 @@ func NewConsoleManager(input io.Reader, output io.Writer) *ConsoleManager {
 		manager.inputFile = inputFile
 		manager.inputTerminal = term.IsTerminal(int(inputFile.Fd()))
 	}
-	if outputFile, ok := output.(*os.File); ok {
-		manager.outputTerminal = term.IsTerminal(int(outputFile.Fd()))
+	switch stream := output.(type) {
+	case *os.File:
+		fd := int(stream.Fd())
+		var err error
+		manager.width, _, err = term.GetSize(fd)
+		manager.outputTerminal = err == nil || term.IsTerminal(fd)
+	case TerminalOutput:
+		manager.outputTerminal = true
+		manager.width = stream.Width
+	}
+	if width, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && width > 0 {
+		manager.width = width
+	} else if manager.width <= 0 {
+		manager.width = 80
 	}
 	return manager
 }
@@ -68,7 +88,7 @@ func (c *ConsoleManager) applyColor(code, text string) string {
 	if !c.outputTerminal {
 		return text
 	}
-	return fmt.Sprintf("\033[%sm%s\033[0m", code, text)
+	return "\033[" + code + "m" + text + "\033[0m"
 }
 
 func (c *ConsoleManager) writef(format string, values ...any) bool {
@@ -102,10 +122,10 @@ func (c *ConsoleManager) ClearScreen() {
 }
 
 func (c *ConsoleManager) Header() {
-	line := strings.Repeat("=", 50)
-	c.writef("\n%s\n", c.applyColor("37", line))
-	c.writef("%s\n", c.applyColor("1;97", "  NordVPN Configuration Generator"))
-	c.writef("%s\n\n", c.applyColor("37", line))
+	c.writef("%s\n%s  %s  %s\n%s\n",
+		c.applyColor("96", "┌───────────────────────────────────┐"),
+		c.applyColor("96", "│"), c.applyColor("1;97", "NordVPN Configuration Generator"), c.applyColor("96", "│"),
+		c.applyColor("96", "└───────────────────────────────────┘"))
 }
 
 func (c *ConsoleManager) PromptSecret(message string) (secret string, returnErr error) {
@@ -114,14 +134,17 @@ func (c *ConsoleManager) PromptSecret(message string) (secret string, returnErr 
 	}
 	if !c.inputTerminal || c.inputFile == nil {
 		input, err := c.readLine(maxTokenReadBytes)
-		c.writef("\n")
 		if err != nil {
-			return "", c.joinOutputError(err)
+			if errors.Is(err, io.EOF) {
+				return "", errors.New("input ended before a value was read")
+			}
+			return "", err
 		}
+		c.writef("\n")
 		if err := c.Err(); err != nil {
 			return "", err
 		}
-		return strings.TrimSpace(input), nil
+		return textutil.TrimSpace(input), nil
 	}
 
 	oldState, err := c.makeRaw(int(c.inputFile.Fd()))
@@ -132,12 +155,18 @@ func (c *ConsoleManager) PromptSecret(message string) (secret string, returnErr 
 	defer func() {
 		restoreErr := c.restore(int(c.inputFile.Fd()), oldState)
 		returnErr = errors.Join(returnErr, restoreErr, c.Err())
+		if returnErr != nil {
+			secret = ""
+		}
 	}()
+	return c.readMasked(c.inputFile)
+}
 
+func (c *ConsoleManager) readMasked(input io.Reader) (string, error) {
 	buffer := make([]byte, 0, 64)
 	oneByte := make([]byte, 1)
 	for totalRead := 0; totalRead < maxRawSecretReadBytes; totalRead++ {
-		n, readErr := c.inputFile.Read(oneByte)
+		n, readErr := input.Read(oneByte)
 		if n == 0 {
 			if readErr != nil {
 				c.writef("\r\n")
@@ -153,7 +182,7 @@ func (c *ConsoleManager) PromptSecret(message string) (secret string, returnErr 
 			if !c.writef("\r\n") {
 				return "", c.Err()
 			}
-			return strings.TrimSpace(string(buffer)), nil
+			return textutil.TrimSpace(string(buffer)), nil
 		case 3:
 			c.writef("\r\n")
 			return "", c.joinOutputError(ErrCancelled)
@@ -185,137 +214,122 @@ func (c *ConsoleManager) PromptSecret(message string) (secret string, returnErr 
 func (c *ConsoleManager) readLine(limit int) (string, error) {
 	var builder strings.Builder
 	builder.Grow(64)
-	for {
-		value, err := c.reader.ReadByte()
-		if err != nil {
-			if errors.Is(err, io.EOF) && builder.Len() > 0 {
-				return strings.TrimSuffix(builder.String(), "\r"), nil
+	for count := 0; ; count++ {
+		value, _, err := c.reader.ReadRune()
+		if err == io.EOF {
+			if count == 0 {
+				return "", io.EOF
 			}
+			break
+		}
+		if err != nil {
 			return "", err
 		}
 		if value == '\n' {
-			return strings.TrimSuffix(builder.String(), "\r"), nil
+			break
 		}
-		if builder.Len() >= limit {
-			for discarded := 0; discarded < maxLineDiscardBytes; discarded++ {
-				value, err = c.reader.ReadByte()
-				if err != nil || value == '\n' {
-					break
+		if count >= limit {
+			for range maxLineDiscardBytes {
+				discarded, _, err := c.reader.ReadRune()
+				if errors.Is(err, io.EOF) || discarded == '\n' {
+					return "", ErrInputTooLong
+				}
+				if err != nil {
+					return "", err
 				}
 			}
-			return "", ErrInputTooLong
+			return "", errors.New("input exceeded maximum length without a line ending")
 		}
-		builder.WriteByte(value)
+		builder.WriteRune(value)
 	}
+	return strings.TrimSuffix(builder.String(), "\r"), nil
 }
 
-func (c *ConsoleManager) PromptPreferences(defaults models.UserPreferences, provided map[string]bool) models.UserPreferences {
-	promptedAny := false
-	announce := func() {
-		if !promptedAny {
-			c.Info("Configuration Options (Enter for default)")
-			promptedAny = true
-		}
+func (c *ConsoleManager) PromptPreferences(prefs models.UserPreferences, provided map[string]bool) (models.UserPreferences, error) {
+	if !provided["dns"] || !provided["use_ip"] || !provided["keepalive"] || !provided["exclude_dedicated"] {
+		c.Info("Configuration Options (Enter for default)")
 	}
-
-	dns := defaults.DNS
+	var err error
 	if !provided["dns"] {
-		announce()
-		dns = c.promptAddress("DNS IP", defaults.DNS)
+		prefs.DNS, err = c.promptAddress("DNS IP", prefs.DNS)
 	}
-
-	useIP := defaults.UseIP
-	if !provided["use_ip"] {
-		announce()
-		useIP = c.promptBool("Use IP for endpoints?", defaults.UseIP)
+	if err == nil && !provided["use_ip"] {
+		prefs.UseIP, err = c.promptBool("Use IP for endpoints?", prefs.UseIP)
 	}
-
-	keepalive := defaults.Keepalive
-	if !provided["keepalive"] {
-		announce()
-		keepalive = c.promptInt("PersistentKeepalive", defaults.Keepalive, 0, models.MaxKeepalive)
+	if err == nil && !provided["keepalive"] {
+		prefs.Keepalive, err = c.promptInt("PersistentKeepalive", prefs.Keepalive, 0, models.MaxKeepalive)
 	}
-
-	excludeDedicated := defaults.ExcludeDedicated
-	if !provided["exclude_dedicated"] {
-		announce()
-		excludeDedicated = c.promptBool("Exclude dedicated IP servers?", defaults.ExcludeDedicated)
+	if err == nil && !provided["exclude_dedicated"] {
+		prefs.ExcludeDedicated, err = c.promptBool("Exclude dedicated IP servers?", prefs.ExcludeDedicated)
 	}
-
-	return models.UserPreferences{
-		DNS:              strings.TrimSpace(dns),
-		UseIP:            useIP,
-		Keepalive:        keepalive,
-		Groups:           defaults.Groups,
-		ExcludeDedicated: excludeDedicated,
-	}
+	prefs.DNS = textutil.TrimSpace(prefs.DNS)
+	return prefs, err
 }
 
-func (c *ConsoleManager) promptString(message, defaultValue string) string {
-	c.writef("%s [%s]: ", c.applyColor("1;97", message), c.applyColor("37", defaultValue))
-	input, err := c.readLine(4096)
-	if err != nil {
-		return defaultValue
+func (c *ConsoleManager) promptString(message, defaultValue string, limit int) (string, error) {
+	if !c.writef("%s [%s]: ", c.applyColor("1;97", message), c.applyColor("37", defaultValue)) {
+		return "", c.Err()
 	}
-	input = strings.TrimSpace(input)
-	if input == "" {
-		return defaultValue
+	input, err := c.readLine(limit)
+	if errors.Is(err, io.EOF) || errors.Is(err, ErrInputTooLong) {
+		return "", nil
 	}
-	return input
+	return textutil.TrimSpace(input), err
 }
 
-func (c *ConsoleManager) promptAddress(message, defaultValue string) string {
+func (c *ConsoleManager) promptAddress(message, defaultValue string) (string, error) {
 	for {
-		value := c.promptString(message, defaultValue)
-		address, err := netip.ParseAddr(strings.TrimSpace(value))
+		value, err := c.promptString(message, defaultValue, 4096)
+		if err != nil {
+			return "", err
+		}
+		if value == "" {
+			value = defaultValue
+		}
+		address, err := wireguard.ParseAddress(value)
 		if err == nil {
-			return address.String()
+			return address.String(), nil
 		}
 		c.Fail("Enter a valid IPv4 or IPv6 address")
-		if c.Err() != nil {
-			return defaultValue
-		}
 	}
 }
 
-func (c *ConsoleManager) promptBool(message string, defaultValue bool) bool {
+func (c *ConsoleManager) promptBool(message string, defaultValue bool) (bool, error) {
 	defaultString := "y/N"
 	if defaultValue {
 		defaultString = "Y/n"
 	}
 	for {
-		c.writef("%s [%s]: ", c.applyColor("1;97", message), c.applyColor("37", defaultString))
-		input, err := c.readLine(16)
+		input, err := c.promptString(message, defaultString, 16)
 		if err != nil {
-			return defaultValue
+			return false, err
 		}
-		switch strings.ToLower(strings.TrimSpace(input)) {
+		switch strings.ToLower(input) {
 		case "":
-			return defaultValue
+			return defaultValue, nil
 		case "y", "yes":
-			return true
+			return true, nil
 		case "n", "no":
-			return false
+			return false, nil
 		default:
 			c.Fail("Enter yes or no")
-			if c.Err() != nil {
-				return defaultValue
-			}
 		}
 	}
 }
 
-func (c *ConsoleManager) promptInt(message string, defaultValue, minimum, maximum int) int {
+func (c *ConsoleManager) promptInt(message string, defaultValue, minimum, maximum int) (int, error) {
 	for {
-		value := c.promptString(message, strconv.Itoa(defaultValue))
-		parsed, err := strconv.Atoi(value)
-		if err == nil && parsed >= minimum && parsed <= maximum {
-			return parsed
+		value, err := c.promptString(message, strconv.Itoa(defaultValue), 4096)
+		if err != nil {
+			return 0, err
+		}
+		if value == "" {
+			return defaultValue, nil
+		}
+		if parsed, ok := textutil.ParseDecimal(value); ok && parsed >= minimum && parsed <= maximum {
+			return parsed, nil
 		}
 		c.Fail(fmt.Sprintf("Enter a value between %d and %d", minimum, maximum))
-		if c.Err() != nil {
-			return defaultValue
-		}
 	}
 }
 
@@ -396,10 +410,11 @@ func (c *ConsoleManager) UpdateProgress(current, total int, message string) {
 	if current > total {
 		current = total
 	}
-	width := 30
-	completed := width * current / total
-	bar := c.applyColor("92", strings.Repeat("█", completed)) + c.applyColor("37", strings.Repeat("░", width-completed))
-	c.writef("\r\033[K%s %s [%s] %d/%d", c.applyColor("96", "→"), message, bar, current, total)
+	const filled = "██████████████████████████████"
+	const empty = "░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░"
+	const width = len(filled) / len("█")
+	completed := int(float64(current) * float64(width) / float64(total))
+	c.writef("\r\033[K\033[96m→\033[0m %s [\033[92m%s\033[37m%s\033[0m] %d/%d", message, filled[:completed*len("█")], empty[completed*len("░"):], current, total)
 }
 
 func (c *ConsoleManager) StopProgress() {
@@ -421,21 +436,51 @@ func (c *ConsoleManager) Info(message string) {
 }
 
 func (c *ConsoleManager) ShowKey(key string) {
-	c.writef("\n%s\n", c.applyColor("1;97", "NordLynx Private Key"))
-	c.writef("%s\n\n", c.applyColor("92", key))
+	if len(key) != 44 || c.width < len(key)+4 {
+		c.writef("%s\n", c.applyColor("1;92", key))
+		return
+	}
+	c.writef("%s\n%s %s %s\n%s\n",
+		c.applyColor("92", "┌──────────── NordLynx Private Key ────────────┐"),
+		c.applyColor("92", "│"), c.applyColor("1;92", key), c.applyColor("92", "│"),
+		c.applyColor("92", "└──────────────────────────────────────────────┘"))
 }
 
 func (c *ConsoleManager) Summary(outputPath string, stats models.GenerationStats, duration float64) {
-	line := strings.Repeat("=", 45)
-	c.writef("\n%s\n", c.applyColor("37", line))
-	c.writef("%s\n", c.applyColor("1;97", "  Complete"))
-	c.writef("%s\n", c.applyColor("37", line))
-	c.writef("  Output Directory:    %s\n", c.applyColor("96", outputPath))
-	c.writef("  Total Files Written: %s\n", c.applyColor("96", strconv.Itoa(stats.Total+stats.Best)))
-	c.writef("   ├── Standard:       %s\n", c.applyColor("96", strconv.Itoa(stats.Total)))
-	c.writef("   └── Optimized:      %s\n", c.applyColor("96", strconv.Itoa(stats.Best)))
-	c.writef("  Duration:            %s\n", c.applyColor("96", fmt.Sprintf("%.2fs", duration)))
-	c.writef("%s\n\n", c.applyColor("37", line))
+	values := [...]string{
+		outputPath,
+		strconv.Itoa(stats.Total + stats.Best),
+		strconv.Itoa(stats.Total),
+		strconv.Itoa(stats.Best),
+		fmt.Sprintf("%.2fs", duration),
+	}
+	labels := [...]string{"Output Directory:", "Total Files Written:", " ├── Standard:", " └── Optimized:", "Duration:"}
+	const labelWidth = len("Total Files Written:  ")
+	pathWidth := min(c.width-labelWidth-5, utf8.RuneCountInString(outputPath))
+	width := max(len(values[1]), len(values[4]), pathWidth)
+	padding := labelWidth + width + 2 - len(" Complete ")
+	c.writef("%s\n", c.applyColor("92", "┌"+strings.Repeat("─", padding/2)+" Complete "+strings.Repeat("─", padding-padding/2)+"┐"))
+	border := c.applyColor("92", "│")
+	for i, value := range values {
+		label := labels[i]
+		for {
+			end := 0
+			for range width {
+				if end == len(value) {
+					break
+				}
+				_, n := utf8.DecodeRuneInString(value[end:])
+				end += n
+			}
+			c.writef("%s %s%-*s %s\n", border, c.applyColor("96", fmt.Sprintf("%-*s", labelWidth, label)), width, value[:end], border)
+			if end == len(value) {
+				break
+			}
+			value = value[end:]
+			label = ""
+		}
+	}
+	c.writef("%s\n", c.applyColor("92", "└"+strings.Repeat("─", width+labelWidth+2)+"┘"))
 }
 
 func (c *ConsoleManager) Wait() {

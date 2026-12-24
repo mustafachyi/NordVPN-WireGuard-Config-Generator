@@ -675,7 +675,10 @@ def test_cli_entry_point_translates_keyboard_interrupt(
         coroutine: object,
     ) -> int:
         coroutine.close()  # type: ignore[attr-defined]
-        raise KeyboardInterrupt
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        handler(signal.SIGTERM, None)
+        raise AssertionError("termination handler returned")
 
     monkeypatch.setattr(
         asyncio,
@@ -687,3 +690,36 @@ def test_cli_entry_point_translates_keyboard_interrupt(
         main_module.cli_entry_point()
 
     assert error.value.code == 130
+
+
+@pytest.mark.parametrize("args", [["--tokn"], [], ["get-key", "--tokn"], ["--group"]])
+async def test_usage_errors_redact_tokens(args: list[str]) -> None:
+    token = "aB" * 32
+    output = StringIO()
+    assert await run([*args, token], StringIO(), output) == 2
+    assert token not in output.getvalue()
+    assert "redacted" in output.getvalue()
+
+
+@pytest.mark.parametrize("token", ["a" * 64, "invalid"])
+async def test_interactive_key_waits_after_success_or_failure(token, key_factory, monkeypatch):
+    ui, output = make_ui(token + "\n")
+    waits = []
+    monkeypatch.setattr(ui, "wait", lambda: waits.append(True))
+    api = FakeAPI(key=key_factory(1))
+    result = await run_get_key(ui, api, "")
+    assert waits == [True]
+    if token == "invalid":
+        assert result == 1 and not api.tokens
+        assert "64 hexadecimal" in output.getvalue()
+    else:
+        assert result == 0 and api.key in output.getvalue()
+
+
+async def test_key_dispatch_cancellation_and_output_failure(key_factory):
+    api = FakeAPI(key=key_factory(1), key_error=asyncio.CancelledError())
+    args = ["get-key", "-t", "a" * 64]
+    output = StringIO()
+    assert await run(args, StringIO(), output, client_factory=lambda: api) == 130
+    assert api.exited and "cancelled" in output.getvalue().lower()
+    assert await run(["unknown"], StringIO(), FailingWriter()) == 1

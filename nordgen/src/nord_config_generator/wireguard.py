@@ -1,8 +1,11 @@
 import base64
 import binascii
-from ipaddress import ip_address
+import re
+from ipaddress import IPv4Address, IPv6Address, ip_address
 
 ENDPOINT_PORT = 51820
+_HOST_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+_HOSTNAME = re.compile(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})+")
 
 
 class WireGuardValueError(ValueError):
@@ -18,29 +21,69 @@ def validate_key(value: str) -> None:
         raise WireGuardValueError("key must be a base64-encoded 32-byte value")
 
 
+def parse_address(value: str) -> IPv4Address | IPv6Address:
+    address = ip_address(value.strip())
+    if isinstance(address, IPv6Address) and address.scope_id is not None:
+        if not re.fullmatch(r"[\w.-]+", address.scope_id, re.ASCII):
+            raise WireGuardValueError("invalid IPv6 scope identifier")
+    return address
+
+
 def validate_endpoint(value: str) -> None:
+    _format_endpoint(value)
+
+
+def _format_endpoint(value: str) -> str:
     endpoint = value.strip()
     if not endpoint:
         raise WireGuardValueError("endpoint is empty")
-    if any(character.isspace() for character in endpoint):
-        raise WireGuardValueError("endpoint contains whitespace")
-    try:
-        ip_address(endpoint)
-        return
-    except ValueError:
-        pass
-    if len(endpoint) > 253 or endpoint.endswith("."):
+    if ":" in endpoint:
+        try:
+            address = parse_address(endpoint)
+        except ValueError as error:
+            raise WireGuardValueError("endpoint IPv6 address is invalid") from error
+        return f"[{address.compressed}]"
+    if len(endpoint) > 253 or _HOSTNAME.fullmatch(endpoint) is None:
         raise WireGuardValueError("endpoint hostname is invalid")
-    labels = endpoint.split(".")
-    if len(labels) < 2:
-        raise WireGuardValueError("endpoint hostname is invalid")
-    for label in labels:
-        if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
-            raise WireGuardValueError("endpoint hostname is invalid")
-        if not all(
-            character.isascii() and (character.isalnum() or character == "-") for character in label
-        ):
-            raise WireGuardValueError("endpoint hostname is invalid")
+    return endpoint
+
+
+class ConfigTemplate:
+    def __init__(self, private_key: str, dns: str, keepalive: int) -> None:
+        try:
+            validate_key(private_key)
+        except WireGuardValueError as error:
+            raise WireGuardValueError(f"invalid private key: {error}") from error
+
+        try:
+            dns_address = parse_address(dns)
+        except ValueError as error:
+            raise WireGuardValueError("invalid DNS address") from error
+        if keepalive < 0 or keepalive > 65535:
+            raise WireGuardValueError("keepalive must be between 0 and 65535 seconds")
+
+        self._prefix = (
+            f"[Interface]\nPrivateKey = {private_key}\n"
+            f"Address = 10.5.0.2/16\nDNS = {dns_address.compressed}\n\n"
+            "[Peer]\nPublicKey = "
+        )
+        self._suffix = f":{ENDPOINT_PORT}\nPersistentKeepalive = {keepalive}\n"
+
+    def render(self, public_key: str, endpoint: str) -> bytes:
+        try:
+            validate_key(public_key)
+        except WireGuardValueError as error:
+            raise WireGuardValueError(f"invalid public key: {error}") from error
+
+        try:
+            host = _format_endpoint(endpoint)
+        except WireGuardValueError as error:
+            raise WireGuardValueError(f"invalid endpoint: {error}") from error
+
+        return (
+            f"{self._prefix}{public_key}\nAllowedIPs = 0.0.0.0/0, ::/0\n"
+            f"Endpoint = {host}{self._suffix}"
+        ).encode()
 
 
 def build_config(
@@ -50,44 +93,4 @@ def build_config(
     dns: str,
     keepalive: int,
 ) -> bytes:
-    try:
-        validate_key(private_key)
-    except WireGuardValueError as error:
-        raise WireGuardValueError(f"invalid private key: {error}") from error
-    try:
-        validate_key(public_key)
-    except WireGuardValueError as error:
-        raise WireGuardValueError(f"invalid public key: {error}") from error
-
-    normalized_endpoint = endpoint.strip()
-    try:
-        validate_endpoint(normalized_endpoint)
-    except WireGuardValueError as error:
-        raise WireGuardValueError(f"invalid endpoint: {error}") from error
-
-    try:
-        dns_address = ip_address(dns.strip())
-    except ValueError as error:
-        raise WireGuardValueError("invalid DNS address") from error
-    if keepalive < 0 or keepalive > 65535:
-        raise WireGuardValueError("keepalive must be between 0 and 65535 seconds")
-
-    host = normalized_endpoint
-    try:
-        endpoint_address = ip_address(normalized_endpoint)
-    except ValueError:
-        endpoint_address = None
-    if endpoint_address is not None:
-        host = endpoint_address.compressed
-        if endpoint_address.version == 6:
-            host = f"[{host}]"
-
-    content = (
-        f"[Interface]\nPrivateKey = {private_key}\n"
-        f"Address = 10.5.0.2/16\nDNS = {dns_address.compressed}\n\n"
-        f"[Peer]\nPublicKey = {public_key}\n"
-        f"AllowedIPs = 0.0.0.0/0, ::/0\n"
-        f"Endpoint = {host}:{ENDPOINT_PORT}\n"
-        f"PersistentKeepalive = {keepalive}\n"
-    )
-    return content.encode()
+    return ConfigTemplate(private_key, dns, keepalive).render(public_key, endpoint)

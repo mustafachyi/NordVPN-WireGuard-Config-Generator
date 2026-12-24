@@ -2,17 +2,17 @@ package client
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	"nordgen/internal/constants"
 	"nordgen/internal/models"
+	"nordgen/internal/textutil"
 	"nordgen/internal/wireguard"
 )
 
@@ -20,10 +20,16 @@ const (
 	credentialsResponseLimit = 64 * 1024
 	geoResponseLimit         = 64 * 1024
 	serversResponseLimit     = 64 * 1024 * 1024
+	readTimeout              = 15 * time.Second
 	userAgent                = "nordgen/1"
 )
 
 var ErrUnauthorized = errors.New("unauthorized")
+
+type unauthorizedStatus int
+
+func (status unauthorizedStatus) Error() string { return fmt.Sprintf("HTTP %d", int(status)) }
+func (unauthorizedStatus) Unwrap() error        { return ErrUnauthorized }
 
 type endpoints struct {
 	servers string
@@ -37,17 +43,16 @@ type NordClient struct {
 }
 
 func NewNordClient() *NordClient {
-	var transport *http.Transport
-	if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
-		transport = defaultTransport.Clone()
-	} else {
-		transport = &http.Transport{}
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   5 * time.Second,
+		MaxConnsPerHost:       10,
+		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: readTimeout,
 	}
-	transport.MaxIdleConns = 10
-	transport.MaxIdleConnsPerHost = 10
-	transport.IdleConnTimeout = 30 * time.Second
-	transport.ResponseHeaderTimeout = 15 * time.Second
-
 	return newNordClient(&http.Client{
 		Timeout:   25 * time.Second,
 		Transport: transport,
@@ -68,18 +73,35 @@ func newNordClient(httpClient *http.Client, target endpoints) *NordClient {
 	}
 }
 
-func (c *NordClient) GetKey(ctx context.Context, token string) (string, error) {
-	headers := make(http.Header, 1)
-	auth := base64.StdEncoding.EncodeToString([]byte("token:" + token))
-	headers.Set("Authorization", "Basic "+auth)
+func (c *NordClient) CloseIdleConnections() {
+	c.httpClient.CloseIdleConnections()
+}
 
-	var payload struct {
-		NordlynxPrivateKey string `json:"nordlynx_private_key"`
+func (c *NordClient) GetKey(ctx context.Context, token string) (string, error) {
+	var value string
+	var object, found bool
+	err := c.getJSON(ctx, c.endpoints.creds, &token, credentialsResponseLimit, func(d *responseDecoder) {
+		object = d.object(func(name string) {
+			if name == "nordlynx_private_key" {
+				value, found = d.text()
+			} else {
+				d.skip()
+			}
+		})
+	})
+	if errors.Is(err, ErrUnauthorized) {
+		return "", err
 	}
-	if err := c.getJSON(ctx, c.endpoints.creds, headers, credentialsResponseLimit, &payload); err != nil {
+	if err != nil {
 		return "", fmt.Errorf("get credentials: %w", err)
 	}
-	privateKey := strings.TrimSpace(payload.NordlynxPrivateKey)
+	if !object {
+		return "", errors.New("credentials response was not a JSON object")
+	}
+	if !found {
+		return "", errors.New("credentials response did not contain a private key")
+	}
+	privateKey := textutil.TrimSpace(value)
 	if err := wireguard.ValidateKey(privateKey); err != nil {
 		return "", fmt.Errorf("credentials response contained an invalid private key: %w", err)
 	}
@@ -87,240 +109,83 @@ func (c *NordClient) GetKey(ctx context.Context, token string) (string, error) {
 }
 
 func (c *NordClient) GetGeo(ctx context.Context) (models.Coordinates, error) {
-	var payload struct {
-		Latitude  *float64 `json:"latitude"`
-		Longitude *float64 `json:"longitude"`
-	}
-	if err := c.getJSON(ctx, c.endpoints.geo, nil, geoResponseLimit, &payload); err != nil {
+	var coords models.Coordinates
+	var object, lat, lon bool
+	err := c.getJSON(ctx, c.endpoints.geo, nil, geoResponseLimit, func(d *responseDecoder) {
+		object = d.object(func(name string) {
+			switch name {
+			case "latitude":
+				coords.Latitude, lat = d.number()
+			case "longitude":
+				coords.Longitude, lon = d.number()
+			default:
+				d.skip()
+			}
+		})
+	})
+	if err != nil {
 		return models.Coordinates{}, fmt.Errorf("get geolocation: %w", err)
 	}
-	if payload.Latitude == nil || payload.Longitude == nil ||
-		*payload.Latitude < -90 || *payload.Latitude > 90 ||
-		*payload.Longitude < -180 || *payload.Longitude > 180 {
-		return models.Coordinates{}, fmt.Errorf("geolocation response contained invalid coordinates")
+	if !object {
+		return models.Coordinates{}, errors.New("geolocation response was not a JSON object")
 	}
-	return models.Coordinates{Latitude: *payload.Latitude, Longitude: *payload.Longitude}, nil
+	if !lat || !lon || coords.Latitude < -90 || coords.Latitude > 90 || coords.Longitude < -180 || coords.Longitude > 180 {
+		return models.Coordinates{}, errors.New("geolocation response contained invalid coordinates")
+	}
+	return coords, nil
 }
 
 func (c *NordClient) GetServers(ctx context.Context) ([]models.RawServer, error) {
-	var records []json.RawMessage
-	if err := c.getJSON(ctx, c.endpoints.servers, nil, serversResponseLimit, &records); err != nil {
+	var servers []models.RawServer
+	var array, nonempty bool
+	err := c.getJSON(ctx, c.endpoints.servers, nil, serversResponseLimit, func(d *responseDecoder) {
+		array = d.array(func() {
+			nonempty = true
+			if server := d.server(); len(server.Locations) != 0 {
+				servers = append(servers, server)
+			}
+		})
+	})
+	if err != nil {
 		return nil, fmt.Errorf("get servers: %w", err)
 	}
-	if len(records) == 0 {
-		return nil, fmt.Errorf("server response was empty")
+	if !array {
+		return nil, errors.New("server response was not a JSON array")
 	}
-	return DecodeServerRecords(records), nil
+	if !nonempty {
+		return nil, errors.New("server response was empty")
+	}
+	if len(servers) == 0 {
+		return []models.RawServer{{}}, nil
+	}
+	return servers, nil
 }
 
-func DecodeServerRecords(records []json.RawMessage) []models.RawServer {
-	servers := make([]models.RawServer, len(records))
-	for index, record := range records {
-		server, ok := decodeServerRecord(record)
-		if ok {
-			servers[index] = server
-		}
-	}
-	return servers
+type responseReader struct {
+	io.LimitedReader
+	timer *time.Timer
 }
 
-func decodeServerRecord(value json.RawMessage) (models.RawServer, bool) {
-	object, ok := decodeObject(value)
-	if !ok {
-		return models.RawServer{}, false
+func (r *responseReader) Read(p []byte) (int, error) {
+	n, err := r.LimitedReader.Read(p)
+	if n > 0 {
+		r.timer.Reset(readTimeout)
 	}
-
-	hostname, ok := decodeString(object["hostname"])
-	if !ok {
-		return models.RawServer{}, false
-	}
-	load, ok := decodeInt(object["load"])
-	if !ok {
-		return models.RawServer{}, false
-	}
-	locations, ok := decodeArray(object["locations"])
-	if !ok || len(locations) == 0 {
-		return models.RawServer{}, false
-	}
-
-	decodedLocations := make([]models.RawLocation, 0, len(locations))
-	for index, value := range locations {
-		location, locationOK := decodeLocation(value)
-		if !locationOK {
-			if index == 0 {
-				return models.RawServer{}, false
-			}
-			continue
-		}
-		decodedLocations = append(decodedLocations, location)
-	}
-
-	station, _ := decodeString(object["station"])
-	return models.RawServer{
-		Hostname:     hostname,
-		Station:      station,
-		Load:         load,
-		Locations:    decodedLocations,
-		Groups:       decodeGroups(object["groups"]),
-		Technologies: decodeTechnologies(object["technologies"]),
-	}, true
+	return n, err
 }
 
-func decodeObject(value json.RawMessage) (map[string]json.RawMessage, bool) {
-	var object map[string]json.RawMessage
-	if len(value) == 0 || json.Unmarshal(value, &object) != nil || object == nil {
-		return nil, false
-	}
-	return object, true
-}
-
-func decodeString(value json.RawMessage) (string, bool) {
-	var decoded *string
-	if len(value) == 0 || json.Unmarshal(value, &decoded) != nil || decoded == nil {
-		return "", false
-	}
-	return *decoded, true
-}
-
-func decodeInt(value json.RawMessage) (int, bool) {
-	var decoded *int
-	if len(value) == 0 || json.Unmarshal(value, &decoded) != nil || decoded == nil {
-		return 0, false
-	}
-	return *decoded, true
-}
-
-func decodeFloat(value json.RawMessage) (float64, bool) {
-	var decoded *float64
-	if len(value) == 0 || json.Unmarshal(value, &decoded) != nil || decoded == nil {
-		return 0, false
-	}
-	return *decoded, true
-}
-
-func decodeArray(value json.RawMessage) ([]json.RawMessage, bool) {
-	var decoded []json.RawMessage
-	if len(value) == 0 || json.Unmarshal(value, &decoded) != nil {
-		return nil, false
-	}
-	return decoded, true
-}
-
-func decodeLocation(value json.RawMessage) (models.RawLocation, bool) {
-	object, ok := decodeObject(value)
-	if !ok {
-		return models.RawLocation{}, false
-	}
-	latitude, ok := decodeFloat(object["latitude"])
-	if !ok {
-		return models.RawLocation{}, false
-	}
-	longitude, ok := decodeFloat(object["longitude"])
-	if !ok {
-		return models.RawLocation{}, false
-	}
-	countryObject, ok := decodeObject(object["country"])
-	if !ok {
-		return models.RawLocation{}, false
-	}
-	country, ok := decodeString(countryObject["name"])
-	if !ok {
-		return models.RawLocation{}, false
-	}
-	cityObject, ok := decodeObject(countryObject["city"])
-	if !ok {
-		return models.RawLocation{}, false
-	}
-	city, ok := decodeString(cityObject["name"])
-	if !ok {
-		return models.RawLocation{}, false
-	}
-
-	return models.RawLocation{
-		Latitude:  latitude,
-		Longitude: longitude,
-		Country: models.RawCountry{
-			Name: country,
-			City: models.RawCity{Name: city},
-		},
-	}, true
-}
-
-func decodeGroups(value json.RawMessage) []models.RawGroup {
-	values, ok := decodeArray(value)
-	if !ok {
-		return nil
-	}
-
-	groups := make([]models.RawGroup, 0, len(values))
-	for _, value := range values {
-		object, ok := decodeObject(value)
-		if !ok {
-			continue
-		}
-		identifier, ok := decodeString(object["identifier"])
-		if !ok {
-			continue
-		}
-		groups = append(groups, models.RawGroup{Identifier: identifier})
-	}
-	return groups
-}
-
-func decodeTechnologies(value json.RawMessage) []models.RawTechnology {
-	values, ok := decodeArray(value)
-	if !ok {
-		return nil
-	}
-
-	technologies := make([]models.RawTechnology, 0, len(values))
-	for _, value := range values {
-		object, ok := decodeObject(value)
-		if !ok {
-			continue
-		}
-		metadataValues, ok := decodeArray(object["metadata"])
-		if !ok {
-			continue
-		}
-
-		metadata := make([]models.RawMetadata, 0, len(metadataValues))
-		for _, metadataValue := range metadataValues {
-			metadataObject, ok := decodeObject(metadataValue)
-			if !ok {
-				continue
-			}
-			name, ok := decodeString(metadataObject["name"])
-			if !ok {
-				continue
-			}
-			value, ok := decodeString(metadataObject["value"])
-			if !ok {
-				continue
-			}
-			metadata = append(metadata, models.RawMetadata{
-				Name:  name,
-				Value: value,
-			})
-		}
-		technologies = append(technologies, models.RawTechnology{Metadata: metadata})
-	}
-	return technologies
-}
-
-func (c *NordClient) getJSON(ctx context.Context, target string, headers http.Header, limit int64, destination any) error {
+func (c *NordClient) getJSON(ctx context.Context, target string, token *string, limit int64, decode func(*responseDecoder)) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
-	for name, values := range headers {
-		for _, value := range values {
-			req.Header.Add(name, value)
-		}
+	if token != nil {
+		req.SetBasicAuth("token", *token)
 	}
-
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("perform request: %w", err)
@@ -328,37 +193,52 @@ func (c *NordClient) getJSON(ctx context.Context, target string, headers http.He
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("%w: HTTP %d", ErrUnauthorized, resp.StatusCode)
+		return unauthorizedStatus(resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 
-	limitedBody := &io.LimitedReader{R: resp.Body, N: limit + 1}
-	decoder := json.NewDecoder(limitedBody)
-	if err := decoder.Decode(destination); err != nil {
-		if limit+1-limitedBody.N > limit {
-			return fmt.Errorf("response exceeded %d bytes", limit)
-		}
-		if errors.Is(err, io.EOF) {
-			return fmt.Errorf("response body was empty")
-		}
-		return fmt.Errorf("decode response: %w", err)
-	}
-	if limit+1-limitedBody.N > limit {
+	if resp.ContentLength > limit {
 		return fmt.Errorf("response exceeded %d bytes", limit)
 	}
-
-	var extra any
-	err = decoder.Decode(&extra)
-	if limit+1-limitedBody.N > limit {
+	body := &responseReader{
+		LimitedReader: io.LimitedReader{R: resp.Body, N: limit + 1},
+		timer:         time.AfterFunc(readTimeout, func() { cancel(context.DeadlineExceeded) }),
+	}
+	defer body.timer.Stop()
+	d := newResponseDecoder(body)
+	decode(d)
+	if d.err == nil {
+		_, err = d.decoder.ReadToken()
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return fmt.Errorf("perform request: %w", cause)
+	}
+	if body.N == 0 {
 		return fmt.Errorf("response exceeded %d bytes", limit)
+	}
+	if d.err != nil {
+		if errors.Is(d.err, io.EOF) && body.N == limit+1 {
+			return errors.New("response body was empty")
+		}
+		return responseError("decode response", d.err)
 	}
 	if err == nil {
-		return fmt.Errorf("response contained multiple JSON values")
+		return errors.New("decode response: multiple JSON values")
 	}
 	if !errors.Is(err, io.EOF) {
-		return fmt.Errorf("decode trailing response data: %w", err)
+		return responseError("decode trailing response data", err)
 	}
 	return nil
+}
+
+func responseError(operation string, err error) error {
+	if syntax, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
+		return fmt.Errorf("%s: invalid JSON at byte %d", operation, syntax.ByteOffset)
+	}
+	if errors.Is(err, io.EOF) {
+		return fmt.Errorf("%s: %w", operation, err)
+	}
+	return fmt.Errorf("perform request: %w", err)
 }

@@ -5,7 +5,6 @@ import threading
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from ipaddress import ip_address
 from typing import Any, TextIO, cast
 
 from rich.console import Console
@@ -26,6 +25,7 @@ from .models import (
     GenerationStats,
     UserPreferences,
 )
+from .wireguard import parse_address
 
 MAX_TOKEN_READ_BYTES = 1024
 MAX_LINE_DISCARD_BYTES = 4096
@@ -333,7 +333,7 @@ class ConsoleManager:
             )
 
             try:
-                return ip_address(value.strip()).compressed
+                return parse_address(value).compressed
             except ValueError:
                 self.fail("Enter a valid IPv4 or IPv6 address")
 
@@ -419,10 +419,20 @@ class ConsoleManager:
                         "\n",
                     }:
                         break
+                else:
+                    raise ValueError("input exceeded maximum length without a line ending")
 
                 raise InputTooLongError("input exceeded maximum length")
 
             characters.append(value)
+
+    def _stop_display(self, stop: Callable[[], None], *, preserve_error: bool) -> None:
+        try:
+            stop()
+        except (OSError, ValueError) as error:
+            self._record_output_error(error)
+            if not preserve_error:
+                raise ConsoleOutputError("write console output") from error
 
     @contextmanager
     def status(
@@ -461,16 +471,7 @@ class ConsoleManager:
             body_failed = True
             raise
         finally:
-            try:
-                status.stop()
-            except (
-                OSError,
-                ValueError,
-            ) as error:
-                self._record_output_error(error)
-
-                if not body_failed:
-                    raise ConsoleOutputError("write console output") from error
+            self._stop_display(status.stop, preserve_error=body_failed)
 
     @contextmanager
     def progress(
@@ -512,13 +513,7 @@ class ConsoleManager:
             self._record_output_error(error)
 
             if started:
-                try:
-                    progress.stop()
-                except (
-                    OSError,
-                    ValueError,
-                ) as stop_error:
-                    self._record_output_error(stop_error)
+                self._stop_display(progress.stop, preserve_error=True)
 
             raise ConsoleOutputError("write console output") from error
 
@@ -534,16 +529,7 @@ class ConsoleManager:
             body_failed = True
             raise
         finally:
-            try:
-                progress.stop()
-            except (
-                OSError,
-                ValueError,
-            ) as error:
-                self._record_output_error(error)
-
-                if not body_failed:
-                    raise ConsoleOutputError("write console output") from error
+            self._stop_display(progress.stop, preserve_error=body_failed)
 
     def success(
         self,
@@ -551,7 +537,7 @@ class ConsoleManager:
     ) -> None:
         self._emit(
             Text(
-                f"✓ {message}",
+                f"{'OK' if self.console.options.ascii_only else '✓'} {message}",
                 style="success",
             )
         )
@@ -562,7 +548,7 @@ class ConsoleManager:
     ) -> None:
         self._emit(
             Text(
-                f"✗ {message}",
+                f"{'Error:' if self.console.options.ascii_only else '✗'} {message}",
                 style="error",
             )
         )
@@ -573,7 +559,7 @@ class ConsoleManager:
     ) -> None:
         self._emit(
             Text(
-                f"→ {message}",
+                f"{'>' if self.console.options.ascii_only else '→'} {message}",
                 style="info",
             )
         )
@@ -582,6 +568,10 @@ class ConsoleManager:
         self,
         key: str,
     ) -> None:
+        if self.console.width < len(key) + 4:
+            self._emit(Text(key, style="success"))
+            return
+
         self._emit(
             Panel(
                 Text(
@@ -602,21 +592,21 @@ class ConsoleManager:
     ) -> None:
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="bright_cyan")
-        grid.add_column()
+        grid.add_column(overflow="fold")
         grid.add_row(
             "Output Directory:",
-            output_path,
+            Text(output_path, overflow="fold", no_wrap=False),
         )
         grid.add_row(
             "Total Files Written:",
             str(stats.total + stats.best),
         )
         grid.add_row(
-            " ├── Standard:",
+            "Standard:" if self.console.options.ascii_only else " ├── Standard:",
             str(stats.total),
         )
         grid.add_row(
-            " └── Optimized:",
+            "Optimized:" if self.console.options.ascii_only else " └── Optimized:",
             str(stats.best),
         )
         grid.add_row(
@@ -649,6 +639,6 @@ class ConsoleManager:
             self._read_line(4096)
         except (
             EOFError,
-            InputTooLongError,
+            ValueError,
         ):
             return

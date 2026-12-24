@@ -1,5 +1,6 @@
 from dataclasses import dataclass
-from ipaddress import ip_address
+
+from .wireguard import parse_address
 
 MAX_KEEPALIVE = 65535
 
@@ -33,7 +34,7 @@ class UserPreferences:
 
     def validate(self) -> None:
         try:
-            ip_address(self.dns.strip())
+            parse_address(self.dns)
         except ValueError as error:
             raise ValueError("DNS must be a valid IPv4 or IPv6 address") from error
         if self.keepalive < 0 or self.keepalive > MAX_KEEPALIVE:

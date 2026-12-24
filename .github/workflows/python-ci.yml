@@ -17,12 +17,16 @@ on:
       - .github/workflows/publish-pypi.yml
   workflow_dispatch:
   workflow_call:
+    inputs:
+      store-distributions:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: python-ci-${{ github.workflow }}-${{ github.ref }}
+  group: python-ci-${{ github.workflow }}-${{ inputs.store-distributions && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -83,6 +87,15 @@ jobs:
           "$RUNNER_TEMP/nordgen-wheel-smoke/bin/python" -m pip install dist/*.whl
           "$RUNNER_TEMP/nordgen-wheel-smoke/bin/python" -m pip check
           "$RUNNER_TEMP/nordgen-wheel-smoke/bin/nordgen" help
+
+      - name: Store distributions
+        if: inputs.store-distributions
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: python-package-distributions
+          path: nordgen/dist/
+          if-no-files-found: error
+          retention-days: 7
 
   compatibility:
     strategy:

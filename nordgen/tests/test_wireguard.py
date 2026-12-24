@@ -64,6 +64,8 @@ def test_build_config_normalizes_addresses_and_terminates_with_newline() -> None
         ("bad", key(2), "us1.example.com", "1.1.1.1", 25),
         (key(1), "bad", "us1.example.com", "1.1.1.1", 25),
         (key(1), key(2), "bad endpoint", "1.1.1.1", 25),
+        (key(1), key(2), "us1.example.com", "fe80::1%zone\nextra", 25),
+        (key(1), key(2), "fe80::1%zone#comment", "1.1.1.1", 25),
         (key(1), key(2), "us1.example.com", "bad", 25),
         (key(1), key(2), "us1.example.com", "1.1.1.1", 65536),
     ],
@@ -77,3 +79,18 @@ def test_build_config_rejects_invalid_values(
 ) -> None:
     with pytest.raises(WireGuardValueError):
         build_config(private_key, public_key, endpoint, dns, keepalive)
+
+
+def test_build_config_preserves_valid_ipv6_scopes() -> None:
+    content = build_config(key(1), key(2), "fe80::1%eth-0.1", "fe80::2%en_1", 25)
+    assert b"Endpoint = [fe80::1%eth-0.1]:51820\n" in content
+    assert b"DNS = fe80::2%en_1\n" in content
+
+
+def test_endpoint_hostname_length_limits():
+    label = "x" * 63
+    valid = ".".join([label, label, label, "x" * 61])
+    validate_endpoint(valid)
+    for invalid in (valid + "x", label + "x.example", "a.-b.example", "a.b-.example"):
+        with pytest.raises(WireGuardValueError):
+            validate_endpoint(invalid)

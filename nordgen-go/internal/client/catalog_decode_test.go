@@ -3,10 +3,13 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -19,7 +22,7 @@ func TestGetServersIsolatesMalformedCatalogueRecords(t *testing.T) {
 	}
 
 	var fixture struct {
-		Records []json.RawMessage `json:"records"`
+		Records []jsontext.Value `json:"records"`
 	}
 	if err := json.Unmarshal(fixtureContent, &fixture); err != nil {
 		t.Fatalf("Unmarshal() error = %v", err)
@@ -36,12 +39,22 @@ func TestGetServersIsolatesMalformedCatalogueRecords(t *testing.T) {
 	defer server.Close()
 
 	client := newNordClient(server.Client(), endpoints{servers: server.URL})
-	servers, err := client.GetServers(context.Background())
+	streamed, err := client.GetServers(context.Background())
 	if err != nil {
 		t.Fatalf("GetServers() error = %v", err)
 	}
+	servers := DecodeServerRecords(fixture.Records)
 	if len(servers) != len(fixture.Records) {
-		t.Fatalf("GetServers() returned %d records, want %d", len(servers), len(fixture.Records))
+		t.Fatalf("DecodeServerRecords() returned %d records, want %d", len(servers), len(fixture.Records))
+	}
+	valid := []int{0, 1, 2, 3, 7, 8, 9, 10}
+	if len(streamed) != len(valid) {
+		t.Fatalf("GetServers() returned %d records, want %d", len(streamed), len(valid))
+	}
+	for i, index := range valid {
+		if !reflect.DeepEqual(streamed[i], servers[index]) {
+			t.Errorf("GetServers() changed record %d", index)
+		}
 	}
 
 	for _, index := range []int{4, 5, 6, 11} {
@@ -77,17 +90,17 @@ func TestDecodeServerRecordRejectsMalformedRequiredFields(t *testing.T) {
 	}
 
 	for _, value := range tests {
-		if server, ok := decodeServerRecord(json.RawMessage(value)); ok {
-			t.Errorf("decodeServerRecord(%s) = %+v, true", value, server)
+		if server := newResponseDecoder(strings.NewReader(value)).server(); len(server.Locations) != 0 {
+			t.Errorf("server(%s) = %+v", value, server)
 		}
 	}
 
-	valid := json.RawMessage(
+	valid := strings.NewReader(
 		`{"hostname":"us1.example.com","load":10,"locations":[` + validLocation + `],"groups":{},"technologies":{}}`,
 	)
-	server, ok := decodeServerRecord(valid)
-	if !ok {
-		t.Fatal("decodeServerRecord() rejected structurally valid required fields")
+	server := newResponseDecoder(valid).server()
+	if len(server.Locations) == 0 {
+		t.Fatal("server() rejected structurally valid required fields")
 	}
 	if server.Groups != nil || server.Technologies != nil {
 		t.Fatalf("optional malformed collections decoded as %+v", server)
@@ -95,21 +108,49 @@ func TestDecodeServerRecordRejectsMalformedRequiredFields(t *testing.T) {
 }
 
 func TestDecodeOptionalCollectionsIgnoreMalformedEntries(t *testing.T) {
-	groups := decodeGroups(json.RawMessage(
+	groups := newResponseDecoder(strings.NewReader(
 		`[null,{}, {"identifier":1}, {"identifier":"legacy_standard"}]`,
-	))
+	)).groups()
 	if len(groups) != 1 || groups[0].Identifier != "legacy_standard" {
-		t.Fatalf("decodeGroups() = %+v", groups)
+		t.Fatalf("groups() = %+v", groups)
 	}
 
-	technologies := decodeTechnologies(json.RawMessage(
+	technologies := newResponseDecoder(strings.NewReader(
 		`[null,{}, {"metadata":{}}, {"metadata":[null,{}, {"name":1,"value":"x"}, {"name":"public_key","value":1}, {"name":"public_key","value":"key"}]}]`,
-	))
+	)).technologies()
 	if len(technologies) != 1 || len(technologies[0].Metadata) != 1 {
-		t.Fatalf("decodeTechnologies() = %+v", technologies)
+		t.Fatalf("technologies() = %+v", technologies)
 	}
 	metadata := technologies[0].Metadata[0]
 	if metadata.Name != "public_key" || metadata.Value != "key" {
 		t.Fatalf("metadata = %+v", metadata)
+	}
+}
+
+func TestCatalogueFieldTypes(t *testing.T) {
+	const location = `{"id":0,"latitude":1.5,"longitude":-1e1,"country":{"extra":[],"name":"Country","city":{"extra":null,"name":"City"}}}`
+	const server = `{"name":"unused","hostname":"us.example.com","locations":[` + location + `,` + location + `],"groups":[{"identifier":"legacy_standard","metadata":[]}],"technologies":[{"id":1,"metadata":[{"name":"public_key","value":"key","extra":{}}]}],"load":`
+	for _, load := range []string{"true", "null", "-1", "101", "1.0", "1e0", "1E1", "999999999999999999999999999999"} {
+		if got := newResponseDecoder(strings.NewReader(server + load + "}")).server(); len(got.Locations) != 0 {
+			t.Errorf("accepted load %q", load)
+		}
+	}
+	for _, load := range []string{"0", "-0", "100"} {
+		got := newResponseDecoder(strings.NewReader(server + load + "}")).server()
+		if len(got.Locations) != 1 || got.Locations[0].Longitude != -10 || len(got.Groups) != 1 || len(got.Technologies) != 1 {
+			t.Errorf("load %q: got %+v", load, got)
+		}
+	}
+}
+
+func TestMalformedCatalogueDoesNotAccumulateEmptyRecords(t *testing.T) {
+	payload := "[" + strings.Repeat("0,", 32768) + "null]"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer server.Close()
+	records, err := newTestClient(server).GetServers(t.Context())
+	if err != nil || len(records) != 1 || cap(records) != 1 || len(records[0].Locations) != 0 {
+		t.Fatalf("GetServers() returned %d records with capacity %d, error %v", len(records), cap(records), err)
 	}
 }

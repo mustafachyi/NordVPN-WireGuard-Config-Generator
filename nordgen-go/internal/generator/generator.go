@@ -38,7 +38,6 @@ type fileJob struct {
 }
 
 type filePathAllocator struct {
-	used       map[string]struct{}
 	nextSuffix map[string]int
 }
 
@@ -64,7 +63,7 @@ func sanitizePathSegment(segment string) string {
 }
 
 func canonicalPathSegment(segment string, maximumBytes int) string {
-	segment = strings.ToLower(strings.TrimSpace(segment))
+	segment = lowerName(segment)
 	segment = strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.C, r) || unicode.IsSpace(r) || strings.ContainsRune(`<>:"/\|?*`, r) {
 			return '_'
@@ -72,45 +71,32 @@ func canonicalPathSegment(segment string, maximumBytes int) string {
 		return r
 	}, segment)
 
-	if maximumBytes > 0 {
-		segment = truncateUTF8(segment, maximumBytes)
-	}
+	segment = truncateUTF8(segment, maximumBytes)
 	segment = strings.TrimRight(segment, ". ")
-	if segment == "" || segment == "." || segment == ".." {
+	if segment == "" {
 		return "unknown"
 	}
 
 	if isWindowsReservedName(segment) {
-		segment = "_" + segment
-		if maximumBytes > 0 {
-			segment = truncateUTF8(segment, maximumBytes)
-		}
-		segment = strings.TrimRight(segment, ". ")
-		if segment == "" || segment == "." || segment == ".." {
-			return "unknown"
-		}
+		segment = strings.TrimRight(truncateUTF8("_"+segment, maximumBytes), ". ")
 	}
 	return segment
 }
 
 func isWindowsReservedName(segment string) bool {
-	base := segment
-	if index := strings.IndexByte(base, '.'); index >= 0 {
-		base = base[:index]
-	}
-	switch strings.ToUpper(base) {
-	case "CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$":
+	base, _, _ := strings.Cut(segment, ".")
+	switch base {
+	case "con", "prn", "aux", "nul", "clock$", "conin$", "conout$":
 		return true
 	}
-	runes := []rune(base)
-	if len(runes) != 4 {
+	if !strings.HasPrefix(base, "com") && !strings.HasPrefix(base, "lpt") {
 		return false
 	}
-	prefix := strings.ToUpper(string(runes[:3]))
-	if prefix != "COM" && prefix != "LPT" {
+	digit, width := utf8.DecodeRuneInString(base[3:])
+	if len(base) != 3+width {
 		return false
 	}
-	switch runes[3] {
+	switch digit {
 	case '1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³':
 		return true
 	default:
@@ -124,9 +110,6 @@ func truncateUTF8(value string, maximumBytes int) string {
 	}
 	for maximumBytes > 0 && !utf8.ValidString(value[:maximumBytes]) {
 		maximumBytes--
-	}
-	if maximumBytes == 0 {
-		return ""
 	}
 	return value[:maximumBytes]
 }
@@ -156,53 +139,26 @@ func (g *Generator) Process(ctx context.Context, privateKey string, prefs models
 		coordinates models.Coordinates
 		err         error
 	}
-	type serverResult struct {
-		servers []models.RawServer
-		err     error
-	}
-
 	requestContext, cancelRequests := context.WithCancel(ctx)
-	defer cancelRequests()
-
 	geoChannel := make(chan geoResult, 1)
-	serverChannel := make(chan serverResult, 1)
 	go func() {
 		coordinates, err := g.client.GetGeo(requestContext)
 		geoChannel <- geoResult{coordinates: coordinates, err: err}
 	}()
-	go func() {
-		servers, err := g.client.GetServers(requestContext)
-		serverChannel <- serverResult{servers: servers, err: err}
-	}()
-
-	var geo geoResult
-	var serverData serverResult
-	geoReceived := false
-	serversReceived := false
-	for !geoReceived || !serversReceived {
-		select {
-		case geo = <-geoChannel:
-			geoReceived = true
-		case serverData = <-serverChannel:
-			serversReceived = true
-			if serverData.err != nil {
-				cancelRequests()
-				g.consoleManager.StopStatus()
-				return "", g.withConsoleError(fmt.Errorf("fetch server data: %w", serverData.err))
-			}
-			if len(serverData.servers) == 0 {
-				cancelRequests()
-				g.consoleManager.StopStatus()
-				return "", g.withConsoleError(fmt.Errorf("server data was empty"))
-			}
-		case <-ctx.Done():
-			cancelRequests()
-			g.consoleManager.StopStatus()
-			return "", g.withConsoleError(ctx.Err())
-		}
+	servers, err := g.client.GetServers(requestContext)
+	if err == nil && len(servers) == 0 {
+		err = errors.New("server data was empty")
 	}
+	if err != nil {
+		cancelRequests()
+	}
+	geo := <-geoChannel
+	cancelRequests()
 	g.consoleManager.StopStatus()
-	if err := g.consoleError(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return "", g.withConsoleError(err)
+	}
+	if err := g.withConsoleError(err); err != nil {
 		return "", err
 	}
 	g.consoleManager.Success("Fetched server data")
@@ -225,12 +181,16 @@ func (g *Generator) Process(ctx context.Context, privateKey string, prefs models
 		g.consoleManager.StopStatus()
 		return "", err
 	}
-	parsed := parseServers(serverData.servers, observer, prefs.Groups, prefs.ExcludeDedicated, prefs.UseIP)
+	parsed := parseServers(servers, observer, prefs.Groups, prefs.ExcludeDedicated, prefs.UseIP)
+	if err := ctx.Err(); err != nil {
+		g.consoleManager.StopStatus()
+		return "", g.withConsoleError(err)
+	}
 	sort.Slice(parsed, func(i, j int) bool {
 		return serverLess(parsed[i], parsed[j])
 	})
 
-	uniqueServers := make([]models.Server, 0, len(parsed))
+	uniqueServers := parsed[:0]
 	seenHostnames := make(map[string]struct{}, len(parsed))
 	for _, server := range parsed {
 		if _, exists := seenHostnames[server.Hostname]; exists {
@@ -244,28 +204,14 @@ func (g *Generator) Process(ctx context.Context, privateKey string, prefs models
 		return "", g.withConsoleError(fmt.Errorf("no servers matched filters"))
 	}
 
-	bestServers := make([]models.Server, 0, len(uniqueServers))
-	type bestKey struct {
-		combo   string
-		country string
-		city    string
+	workingDir, err := filepath.Abs(g.workingDir)
+	if err != nil {
+		g.consoleManager.StopStatus()
+		return "", g.withConsoleError(err)
 	}
-	seenBest := make(map[bestKey]struct{}, len(uniqueServers))
-	for _, server := range uniqueServers {
-		key := bestKey{combo: server.Combo, country: server.Country, city: server.City}
-		if _, exists := seenBest[key]; exists {
-			continue
-		}
-		seenBest[key] = struct{}{}
-		bestServers = append(bestServers, server)
-	}
-
-	g.Stats.Total = len(uniqueServers)
-	g.Stats.Best = len(bestServers)
-
 	now := g.now()
 	outputName := fmt.Sprintf("nordvpn_configs_%s_%09d", now.Format("20060102_150405"), now.Nanosecond())
-	temporaryRoot, err := os.MkdirTemp(g.workingDir, ".nordgen-")
+	temporaryRoot, err := os.MkdirTemp(workingDir, ".nordgen-")
 	if err != nil {
 		g.consoleManager.StopStatus()
 		return "", g.withConsoleError(fmt.Errorf("create temporary output directory: %w", err))
@@ -276,22 +222,9 @@ func (g *Generator) Process(ctx context.Context, privateKey string, prefs models
 			_ = os.RemoveAll(temporaryRoot)
 		}
 	}()
-	if err := secureOutputRoot(temporaryRoot); err != nil {
-		g.consoleManager.StopStatus()
-		return "", g.withConsoleError(fmt.Errorf("secure temporary output directory: %w", err))
-	}
-
-	jobs, err := g.buildJobs(temporaryRoot, uniqueServers, "configs", privateKey, prefs)
-	if err == nil {
-		var bestJobs []fileJob
-		bestJobs, err = g.buildJobs(temporaryRoot, bestServers, "best_configs", privateKey, prefs)
-		jobs = append(jobs, bestJobs...)
-	}
+	jobs, err := g.prepareJobs(temporaryRoot, uniqueServers, privateKey, prefs)
 	g.consoleManager.StopStatus()
-	if err != nil {
-		return "", g.withConsoleError(fmt.Errorf("build configuration files: %w", err))
-	}
-	if err := g.consoleError(); err != nil {
+	if err := g.withConsoleError(err); err != nil {
 		return "", err
 	}
 	g.consoleManager.Success("Dataset processed")
@@ -299,42 +232,55 @@ func (g *Generator) Process(ctx context.Context, privateKey string, prefs models
 		return "", err
 	}
 
-	if err := g.writeJobsParallel(ctx, jobs); err != nil {
-		return "", fmt.Errorf("write configuration files: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
+	if err := g.writeJobsParallel(ctx, temporaryRoot, jobs); err != nil {
 		return "", err
 	}
-
-	finalPath := filepath.Join(g.workingDir, outputName)
-	if _, err := os.Lstat(finalPath); err == nil {
-		return "", fmt.Errorf("commit output directory: destination already exists: %s", finalPath)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("inspect output destination: %w", err)
-	}
-	if err := os.Rename(temporaryRoot, finalPath); err != nil {
-		return "", fmt.Errorf("commit output directory: %w", err)
+	finalPath := filepath.Join(workingDir, outputName)
+	if err := commitOutput(ctx, temporaryRoot, finalPath); err != nil {
+		return "", err
 	}
 	committed = true
 	g.consoleManager.Success("Configuration files written")
 	if err := g.consoleError(); err != nil {
 		return "", err
 	}
-	return filepath.Clean(finalPath), nil
+	return finalPath, nil
+}
+
+func (g *Generator) prepareJobs(root string, servers []models.Server, privateKey string, prefs models.UserPreferences) ([]fileJob, error) {
+	if err := secureOutputRoot(root); err != nil {
+		return nil, fmt.Errorf("secure temporary output directory: %w", err)
+	}
+	return g.buildJobs(root, servers, privateKey, prefs)
+}
+
+func commitOutput(ctx context.Context, root, destination string) error {
+	if _, err := os.Lstat(destination); err == nil {
+		return fmt.Errorf("commit output directory: destination already exists: %s", destination)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect output destination: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(root, destination); err != nil {
+		return fmt.Errorf("commit output directory: %w", err)
+	}
+	return nil
 }
 
 func validateGroups(prefs models.UserPreferences) error {
-	dedicated := constants.GroupDedicatedID
-	seen := make(map[string]struct{}, len(prefs.Groups))
+	var seen constants.GroupSet
 	for _, group := range prefs.Groups {
-		if !constants.IsTypeGroup(group) {
+		mask := constants.GroupMask(group)
+		if mask == 0 {
 			return fmt.Errorf("unknown server group identifier %q", group)
 		}
-		if _, duplicate := seen[group]; duplicate {
+		if seen&mask != 0 {
 			return fmt.Errorf("duplicate server group identifier %q", group)
 		}
-		seen[group] = struct{}{}
-		if prefs.ExcludeDedicated && group == dedicated {
+		seen |= mask
+		if prefs.ExcludeDedicated && group == constants.GroupDedicatedID {
 			return fmt.Errorf("cannot require the dedicated group while excluding dedicated servers")
 		}
 	}
@@ -367,57 +313,71 @@ func serverLess(left, right models.Server) bool {
 }
 
 func newFilePathAllocator(capacity int) *filePathAllocator {
-	return &filePathAllocator{
-		used:       make(map[string]struct{}, capacity),
-		nextSuffix: make(map[string]int, capacity),
-	}
+	return &filePathAllocator{nextSuffix: make(map[string]int, capacity)}
 }
 
 func (allocator *filePathAllocator) allocate(directory, nameRoot string) string {
-	basePath := filepath.Join(directory, nameRoot)
-	suffix := allocator.nextSuffix[basePath]
+	base := filepath.Join(directory, nameRoot+".conf")
+	suffix := allocator.nextSuffix[base]
+	if suffix == 0 {
+		allocator.nextSuffix[base] = 1
+		return base
+	}
 	for {
-		fileName := nameRoot + ".conf"
-		if suffix > 0 {
-			fileName = nameRoot + "_" + strconv.Itoa(suffix) + ".conf"
-		}
-		candidate := filepath.Join(directory, fileName)
+		candidate := filepath.Join(directory, nameRoot+"_"+strconv.Itoa(suffix)+".conf")
 		suffix++
-		if _, exists := allocator.used[candidate]; exists {
-			continue
+		if allocator.nextSuffix[candidate] == 0 {
+			allocator.nextSuffix[candidate] = 1
+			allocator.nextSuffix[base] = suffix
+			return candidate
 		}
-		allocator.used[candidate] = struct{}{}
-		allocator.nextSuffix[basePath] = suffix
-		return candidate
 	}
 }
 
-func (g *Generator) buildJobs(root string, servers []models.Server, subdirectory, privateKey string, prefs models.UserPreferences) ([]fileJob, error) {
-	jobs := make([]fileJob, 0, len(servers))
+func (g *Generator) buildJobs(root string, servers []models.Server, privateKey string, prefs models.UserPreferences) ([]fileJob, error) {
+	template, err := wireguard.NewConfigTemplate(privateKey, prefs.DNS, prefs.Keepalive)
+	if err != nil {
+		return nil, err
+	}
+	type location struct{ combo, country, city string }
+	directories := make(map[location]string)
 	allocator := newFilePathAllocator(len(servers))
-
-	for _, server := range servers {
-		country := canonicalPathSegment(server.Country, directoryMaxLength)
-		city := canonicalPathSegment(server.City, directoryMaxLength)
-		combo := canonicalPathSegment(server.Combo, directoryMaxLength)
-		nameRoot := canonicalPathSegment(server.Name, fileNameMaxLength)
-		directory := filepath.Join(root, subdirectory, combo, country, city)
-		path := allocator.allocate(directory, nameRoot)
-
+	jobs := make([]fileJob, len(servers), 2*len(servers))
+	best := jobs[len(servers):]
+	for index, server := range servers {
+		key := location{server.Combo, server.Country, server.City}
+		directory, seen := directories[key]
+		var bestDirectory string
+		if !seen {
+			directory = filepath.Join(
+				canonicalPathSegment(key.combo, directoryMaxLength),
+				canonicalPathSegment(key.country, directoryMaxLength),
+				canonicalPathSegment(key.city, directoryMaxLength),
+			)
+			bestDirectory = filepath.Join(root, "best_configs", directory)
+			directory = filepath.Join(root, "configs", directory)
+			directories[key] = directory
+		}
+		name := canonicalPathSegment(server.Name, fileNameMaxLength)
 		endpoint := server.Hostname
 		if prefs.UseIP {
 			endpoint = server.Station
 		}
-		content, err := wireguard.BuildConfig(privateKey, server.PublicKey, endpoint, prefs.DNS, prefs.Keepalive)
+		content, err := template.Render(server.PublicKey, endpoint)
 		if err != nil {
 			return nil, fmt.Errorf("server %s: %w", server.Hostname, err)
 		}
-		jobs = append(jobs, fileJob{path: path, content: content})
+		if !seen {
+			path := allocator.allocate(bestDirectory, name)
+			best = append(best, fileJob{path: path, content: content})
+		}
+		jobs[index] = fileJob{path: allocator.allocate(directory, name), content: content}
 	}
-	return jobs, nil
+	g.Stats = models.GenerationStats{Total: len(jobs), Best: len(best)}
+	return jobs[:len(jobs)+len(best)], nil
 }
 
-func (g *Generator) writeJobsParallel(ctx context.Context, jobs []fileJob) error {
+func (g *Generator) writeJobsParallel(ctx context.Context, root string, jobs []fileJob) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -430,27 +390,9 @@ func (g *Generator) writeJobsParallel(ctx context.Context, jobs []fileJob) error
 		g.consoleManager.StopStatus()
 		return err
 	}
-	directories := make(map[string]struct{}, len(jobs))
-	for _, job := range jobs {
-		directories[filepath.Dir(job.path)] = struct{}{}
-	}
-	orderedDirectories := make([]string, 0, len(directories))
-	for directory := range directories {
-		orderedDirectories = append(orderedDirectories, directory)
-	}
-	sort.Strings(orderedDirectories)
-	for _, directory := range orderedDirectories {
-		if err := ctx.Err(); err != nil {
-			g.consoleManager.StopStatus()
-			return err
-		}
-		if err := os.MkdirAll(directory, 0700); err != nil {
-			g.consoleManager.StopStatus()
-			return err
-		}
-	}
+	err := prepareDirectories(ctx, root, jobs)
 	g.consoleManager.StopStatus()
-	if err := g.consoleError(); err != nil {
+	if err := g.withConsoleError(err); err != nil {
 		return err
 	}
 	g.consoleManager.Success("File system prepared")
@@ -458,105 +400,109 @@ func (g *Generator) writeJobsParallel(ctx context.Context, jobs []fileJob) error
 		return err
 	}
 
-	const message = "Writing all configs"
-	progressEnabled := g.consoleManager.StartProgress(len(jobs), message)
+	progressEnabled := g.consoleManager.StartProgress(len(jobs), progressMessage)
 	if err := g.consoleError(); err != nil {
 		return err
 	}
 
-	workerContext, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobChannel := make(chan fileJob)
-	var completed atomic.Int64
-	var firstError error
-	var firstErrorOnce sync.Once
-	var workers sync.WaitGroup
-
-	workerCount := runtime.GOMAXPROCS(0) * 2
-	if workerCount < 2 {
-		workerCount = 2
-	}
-	if workerCount > 32 {
-		workerCount = 32
-	}
-	if workerCount > len(jobs) {
-		workerCount = len(jobs)
-	}
-
-	for index := 0; index < workerCount; index++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for {
-				select {
-				case <-workerContext.Done():
-					return
-				case job, open := <-jobChannel:
-					if !open {
-						return
-					}
-					if err := writeFileExclusive(job.path, job.content); err != nil {
-						firstErrorOnce.Do(func() {
-							firstError = err
-							cancel()
-						})
-						return
-					}
-					completed.Add(1)
-				}
-			}
-		}()
-	}
-
-	progressDone := make(chan struct{})
+	workerContext, cancel := context.WithCancelCause(ctx)
+	var next, completed atomic.Int64
+	var workers, progress sync.WaitGroup
 	if progressEnabled {
-		go func() {
-			defer close(progressDone)
-			ticker := time.NewTicker(50 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ticker.C:
-					g.consoleManager.UpdateProgress(int(completed.Load()), len(jobs), message)
-					if g.consoleManager.Err() != nil {
-						cancel()
-						return
-					}
-				case <-workerContext.Done():
-					g.consoleManager.UpdateProgress(int(completed.Load()), len(jobs), message)
-					return
-				}
-			}
-		}()
-	} else {
-		close(progressDone)
+		progress.Go(func() { g.trackProgress(workerContext, cancel, &completed, len(jobs)) })
 	}
 
-sendLoop:
-	for _, job := range jobs {
-		select {
-		case <-workerContext.Done():
-			break sendLoop
-		case jobChannel <- job:
-		}
+	workerCount := min(len(jobs), 32, runtime.GOMAXPROCS(0)*2)
+	for range workerCount {
+		workers.Go(func() {
+			for workerContext.Err() == nil {
+				index := next.Add(1) - 1
+				if index >= int64(len(jobs)) {
+					return
+				}
+				job := jobs[index]
+				if err := writeFileExclusive(job.path, job.content); err != nil {
+					cancel(fmt.Errorf("write configuration files: %w", err))
+					return
+				}
+				completed.Add(1)
+			}
+		})
 	}
-	close(jobChannel)
 	workers.Wait()
-	cancel()
-	<-progressDone
+	err = context.Cause(workerContext)
+	cancel(nil)
+	progress.Wait()
 	g.consoleManager.StopProgress()
 
-	if firstError != nil {
-		return firstError
-	}
-	if err := g.consoleError(); err != nil {
-		return err
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if completed.Load() != int64(len(jobs)) {
+	if err != nil {
+		return err
+	}
+	return g.verifyCompletion(int(completed.Load()), len(jobs))
+}
+
+const progressMessage = "Writing all configs"
+
+func (g *Generator) trackProgress(ctx context.Context, cancel context.CancelCauseFunc, completed *atomic.Int64, total int) {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			g.consoleManager.UpdateProgress(int(completed.Load()), total, progressMessage)
+			if err := g.consoleError(); err != nil {
+				cancel(err)
+				return
+			}
+		case <-ctx.Done():
+			g.consoleManager.UpdateProgress(int(completed.Load()), total, progressMessage)
+			return
+		}
+	}
+}
+
+func (g *Generator) verifyCompletion(completed, total int) error {
+	if err := g.consoleError(); err != nil {
+		return err
+	}
+	if completed != total {
 		return errors.New("configuration write stopped before completion")
+	}
+	return nil
+}
+
+func prepareDirectories(ctx context.Context, root string, jobs []fileJob) error {
+	directories := make(map[string]struct{})
+	ordered := make([]string, 0)
+	for _, job := range jobs {
+		parent := filepath.Dir(job.path)
+		if _, exists := directories[parent]; exists {
+			continue
+		}
+		relative, err := filepath.Rel(root, parent)
+		if err != nil || !filepath.IsLocal(relative) {
+			return fmt.Errorf("configuration path escapes output root: %s", parent)
+		}
+		for ; relative != "."; relative = filepath.Dir(relative) {
+			directory := filepath.Join(root, relative)
+			if _, exists := directories[directory]; exists {
+				break
+			}
+			directories[directory] = struct{}{}
+			ordered = append(ordered, directory)
+		}
+	}
+	sort.Strings(ordered)
+	for _, directory := range ordered {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := createDirectory(directory); err != nil {
+			return fmt.Errorf("prepare output directories: %w", err)
+		}
 	}
 	return nil
 }
@@ -566,13 +512,17 @@ func writeFileExclusive(path string, content []byte) error {
 	if err != nil {
 		return err
 	}
+	return writeAndClose(file, content)
+}
+
+func writeAndClose(file *os.File, content []byte) error {
 	_, writeErr := file.Write(content)
 	closeErr := file.Close()
 	result := errors.Join(writeErr, closeErr)
 	if result == nil {
 		return nil
 	}
-	return errors.Join(result, os.Remove(path))
+	return errors.Join(result, os.Remove(file.Name()))
 }
 
 func (g *Generator) consoleError() error {

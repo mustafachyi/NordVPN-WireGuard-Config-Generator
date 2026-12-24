@@ -198,6 +198,10 @@ async def test_get_geo_accepts_valid_and_rejects_invalid_coordinates() -> None:
             "longitude": 0,
         },
         {
+            "latitude": 10**400,
+            "longitude": 0,
+        },
+        {
             "latitude": 91,
             "longitude": 0,
         },
@@ -222,7 +226,7 @@ async def test_get_geo_accepts_valid_and_rejects_invalid_coordinates() -> None:
             assert coordinates.latitude == 36.75
             assert coordinates.longitude == 3.06
 
-            for _ in range(5):
+            for _ in range(len(payloads)):
                 with pytest.raises(
                     NordClientError,
                     match=(
@@ -301,6 +305,7 @@ async def test_get_json_rejects_protocol_and_body_failures() -> None:
     responses = [
         web.Response(status=502),
         web.Response(body=b""),
+        web.Response(body=b"[" * 10000),
         web.Response(body=b"{"),
         web.Response(body=b"{} {}"),
         web.Response(body=b"x" * 65),
@@ -320,6 +325,7 @@ async def test_get_json_rejects_protocol_and_body_failures() -> None:
             for limit, pattern in [
                 (64, "status"),
                 (64, "empty"),
+                (10000, "decode"),
                 (64, "decode"),
                 (64, "decode"),
                 (64, "exceeded"),
@@ -398,3 +404,33 @@ async def test_get_json_honors_cancellation() -> None:
                 await task
 
             release.set()
+
+
+async def test_geo_and_catalogue_preserve_http_error_context() -> None:
+    async def handler(request: web.Request) -> web.Response:
+        return web.Response(status=503)
+
+    async with serve(handler) as root:
+        async with NordClient(endpoints=endpoints(root)) as client:
+            with pytest.raises(
+                NordClientError, match="get geolocation: unexpected HTTP status 503"
+            ):
+                await client.get_geo()
+            with pytest.raises(NordClientError, match="get servers: unexpected HTTP status 503"):
+                await client.get_servers()
+
+
+async def test_chunked_response_enforces_limit_without_content_length() -> None:
+    async def handler(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        await response.write(b"[" + b" " * 65535)
+        await response.write(b"]")
+        await response.write_eof()
+        return response
+
+    async with serve(handler) as root:
+        async with NordClient(endpoints=endpoints(root)) as client:
+            with pytest.raises(NordClientError, match="response exceeded 65536 bytes"):
+                await client._get_json(root, None, 65536)

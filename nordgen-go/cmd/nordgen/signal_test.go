@@ -92,3 +92,42 @@ func TestResolvePrivateKeyMapsCancelledPromptRead(t *testing.T) {
 		t.Fatalf("resolvePrivateKey() error = %v", err)
 	}
 }
+
+type cancelOnOutput struct {
+	message string
+	cancel  context.CancelFunc
+	output  bytes.Buffer
+}
+
+func (w *cancelOnOutput) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(w.message)) {
+		w.cancel()
+	}
+	return w.output.Write(p)
+}
+
+func TestInteractiveCommandCancellation(t *testing.T) {
+	key := mainTestKey(1)
+	api := fakeNordAPI{key: key, servers: []models.RawServer{mainTestServer()}}
+	for _, message := range []string{key, "DNS IP", "Total Files Written:"} {
+		t.Chdir(t.TempDir())
+		ctx, cancel := context.WithCancel(t.Context())
+		writer := &cancelOnOutput{message: message, cancel: cancel}
+		manager := ui.NewConsoleManager(strings.NewReader(strings.Repeat("a", 64)+"\n\n\n\n\n"), writer)
+		var code int
+		if message == key {
+			code = runGetKey(ctx, manager, api, "")
+		} else {
+			options := generateOptions{prefs: models.UserPreferences{DNS: defaultDNS, Keepalive: 25}}
+			code = runGenerate(ctx, manager, api, options)
+		}
+		cancel()
+		if code != 130 || !strings.Contains(writer.output.String(), "Operation cancelled") {
+			t.Fatalf("cancel at %q: exit %d, output %q", message, code, writer.output.String())
+		}
+		files, err := os.ReadDir(".")
+		if err != nil || (message == "Total Files Written:" && len(files) != 1) || (message != "Total Files Written:" && len(files) != 0) {
+			t.Fatalf("cancel at %q: files %v, error %v", message, files, err)
+		}
+	}
+}

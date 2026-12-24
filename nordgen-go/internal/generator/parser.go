@@ -2,21 +2,30 @@ package generator
 
 import (
 	"math"
-	"net/netip"
-	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"nordgen/internal/constants"
 	"nordgen/internal/models"
+	"nordgen/internal/textutil"
 	"nordgen/internal/wireguard"
 )
 
 const earthRadiusKM = 6371.0
 
 func parseServers(rawServers []models.RawServer, observer *models.Coordinates, reqGroups []string, excludeDedicated, useIP bool) []models.Server {
-	required := make(map[string]struct{}, len(reqGroups))
-	for _, group := range reqGroups {
-		required[group] = struct{}{}
+	var combinations [constants.GroupSetCount]string
+	var required, excluded constants.GroupSet
+	for _, id := range reqGroups {
+		mask := constants.GroupMask(id)
+		if mask == 0 {
+			return nil
+		}
+		required |= mask
+	}
+	if excludeDedicated {
+		excluded = constants.GroupMask(constants.GroupDedicatedID)
 	}
 
 	var observerLatitudeRadians float64
@@ -34,47 +43,26 @@ func parseServers(rawServers []models.RawServer, observer *models.Coordinates, r
 			continue
 		}
 
-		hostname := strings.ToLower(strings.TrimSpace(raw.Hostname))
+		var groups constants.GroupSet
+		for _, group := range raw.Groups {
+			groups |= constants.GroupMask(group.Identifier)
+		}
+		if groups == 0 || groups&excluded != 0 || groups&required != required {
+			continue
+		}
+
+		hostname := lowerName(raw.Hostname)
 		if err := wireguard.ValidateEndpoint(hostname); err != nil {
 			continue
 		}
 
-		station := strings.TrimSpace(raw.Station)
+		station := textutil.TrimSpace(raw.Station)
 		if useIP {
-			address, err := netip.ParseAddr(station)
+			address, err := wireguard.ParseAddress(station)
 			if err != nil {
 				continue
 			}
 			station = address.String()
-		}
-
-		groupSet := make(map[string]struct{}, len(raw.Groups))
-		hasDedicated := false
-		for _, group := range raw.Groups {
-			identifier := group.Identifier
-			if !constants.IsTypeGroup(identifier) {
-				continue
-			}
-			groupSet[identifier] = struct{}{}
-			if identifier == constants.GroupDedicatedID {
-				hasDedicated = true
-			}
-		}
-		if len(groupSet) == 0 || excludeDedicated && hasDedicated {
-			continue
-		}
-		if !containsAllGroups(groupSet, required) {
-			continue
-		}
-
-		groupIDs := make([]string, 0, len(groupSet))
-		for identifier := range groupSet {
-			groupIDs = append(groupIDs, identifier)
-		}
-		sort.Strings(groupIDs)
-		comboParts := make([]string, len(groupIDs))
-		for index, identifier := range groupIDs {
-			comboParts[index], _ = constants.GroupAlias(identifier)
 		}
 
 		publicKey := findPublicKey(raw.Technologies)
@@ -86,15 +74,15 @@ func parseServers(rawServers []models.RawServer, observer *models.Coordinates, r
 		if !validCoordinates(location.Latitude, location.Longitude) {
 			continue
 		}
-		country := strings.TrimSpace(location.Country.Name)
-		city := strings.TrimSpace(location.Country.City.Name)
+		country := textutil.TrimSpace(location.Country.Name)
+		city := textutil.TrimSpace(location.Country.City.Name)
 		if country == "" || city == "" {
 			continue
 		}
 
-		name := strings.SplitN(hostname, ".", 2)[0]
-		if name == "" {
-			continue
+		name, _, _ := strings.Cut(hostname, ".")
+		if combinations[groups] == "" {
+			combinations[groups] = groups.Combination()
 		}
 
 		distance := 0.0
@@ -117,27 +105,54 @@ func parseServers(rawServers []models.RawServer, observer *models.Coordinates, r
 			City:      city,
 			PublicKey: publicKey,
 			Distance:  distance,
-			Combo:     strings.Join(comboParts, "_"),
+			Combo:     combinations[groups],
 		})
 	}
 
 	return parsed
 }
 
-func containsAllGroups(actual, required map[string]struct{}) bool {
-	for group := range required {
-		if _, exists := actual[group]; !exists {
-			return false
+func lowerName(value string) string {
+	value = strings.ReplaceAll(textutil.TrimSpace(value), "\u0130", "i\u0307")
+	if !strings.Contains(value, "\u03a3") {
+		return strings.ToLower(value)
+	}
+	var result strings.Builder
+	result.Grow(len(value))
+	for index, r := range value {
+		if r == '\u03a3' && isFinalSigma(value[:index], value[index+len("\u03a3"):]) {
+			result.WriteRune('\u03c2')
+		} else {
+			result.WriteRune(unicode.ToLower(r))
 		}
 	}
-	return true
+	return result.String()
+}
+
+func isFinalSigma(before, after string) bool {
+	previous := strings.LastIndexFunc(before, caseSignificant)
+	if previous < 0 || !startsCased(before[previous:]) {
+		return false
+	}
+	next := strings.IndexFunc(after, caseSignificant)
+	return next < 0 || !startsCased(after[next:])
+}
+
+func startsCased(value string) bool {
+	r, _ := utf8.DecodeRuneInString(value)
+	return unicode.In(r, unicode.LC, unicode.Other_Lowercase, unicode.Other_Uppercase)
+}
+
+func caseSignificant(r rune) bool {
+	const wordPunctuation = "'.:\u00b7\u0387\u055f\u05f4\u2018\u2019\u2024\u2027\ufe13\ufe52\ufe55\uff07\uff0e\uff1a"
+	return !strings.ContainsRune(wordPunctuation, r) && !unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.Lm, unicode.Sk)
 }
 
 func findPublicKey(technologies []models.RawTechnology) string {
 	for _, technology := range technologies {
 		for _, metadata := range technology.Metadata {
 			if metadata.Name == "public_key" {
-				if value := strings.TrimSpace(metadata.Value); value != "" {
+				if value := textutil.TrimSpace(metadata.Value); value != "" {
 					return value
 				}
 			}
@@ -147,9 +162,7 @@ func findPublicKey(technologies []models.RawTechnology) string {
 }
 
 func validCoordinates(latitude, longitude float64) bool {
-	return !math.IsNaN(latitude) && !math.IsNaN(longitude) &&
-		!math.IsInf(latitude, 0) && !math.IsInf(longitude, 0) &&
-		latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180
+	return latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180
 }
 
 func calculateDistance(observerLatitudeRadians, observerLongitudeRadians, observerLatitudeCosine, latitude, longitude float64) float64 {

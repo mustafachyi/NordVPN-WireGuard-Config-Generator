@@ -105,6 +105,7 @@ jobs:
           cleanup: true
 
       - name: Build Docker image
+        id: build-image
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
         env:
           DOCKER_BUILD_SUMMARY: "false"
@@ -135,32 +136,34 @@ jobs:
 
       - name: Clean up acceptance resources
         if: ${{ always() }}
+        env:
+          IMAGE_BUILT: ${{ steps.build-image.outcome == 'success' }}
         run: |
           set -uo pipefail
 
           cleanup_status=0
 
-          mapfile -t container_ids < <(
+          if ! containers=$(
             docker container ls \
               --all \
               --quiet \
               --filter "label=nordgen.live-acceptance=${GITHUB_RUN_ID}"
-          )
-
-          if (( ${#container_ids[@]} > 0 )); then
+          ); then
+            cleanup_status=1
+          elif [[ -n "$containers" ]]; then
+            mapfile -t container_ids <<< "$containers"
             docker container rm \
               --force \
               "${container_ids[@]}" \
               >/dev/null || cleanup_status=1
           fi
 
-          docker image rm \
-            --force \
-            "$LIVE_DOCKER_IMAGE" \
-            >/dev/null 2>&1 || true
+          if [[ "$IMAGE_BUILT" == "true" ]]; then
+            docker image rm --force "$LIVE_DOCKER_IMAGE" >/dev/null || cleanup_status=1
+          fi
 
           case "${LIVE_ROOT:-}" in
-            "$RUNNER_TEMP"/nordgen-live-"$GITHUB_RUN_ID"-*)
+            "$RUNNER_TEMP/nordgen-live-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
               rm -rf -- "$LIVE_ROOT" || cleanup_status=1
               ;;
             "")

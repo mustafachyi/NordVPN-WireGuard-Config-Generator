@@ -112,6 +112,7 @@ func TestParseServersRejectsInvalidRecords(t *testing.T) {
 		mutate(func(server *models.RawServer) { server.Locations[0].Latitude = math.NaN() }),
 		mutate(func(server *models.RawServer) { server.Locations[0].Country.Name = "" }),
 		mutate(func(server *models.RawServer) { server.Technologies[0].Metadata[0].Value = "bad" }),
+		mutate(func(server *models.RawServer) { server.Technologies = nil }),
 	}
 	for index, value := range cases {
 		if parsed := parseServers([]models.RawServer{value}, nil, nil, false, false); len(parsed) != 0 {
@@ -124,5 +125,57 @@ func TestCalculateDistance(t *testing.T) {
 	distance := calculateDistance(0, 0, 1, 0, 1)
 	if math.Abs(distance-111.195) > 0.1 {
 		t.Fatalf("calculateDistance() = %.3f", distance)
+	}
+}
+
+func BenchmarkParseServers(b *testing.B) {
+	servers := make([]models.RawServer, 1000)
+	for index := range servers {
+		servers[index] = rawServer("us1.example.com", 20, 40, 70, constants.GroupStandardID, constants.GroupP2PID)
+	}
+	for b.Loop() {
+		parseServers(servers, &models.Coordinates{}, []string{constants.GroupStandardID}, false, false)
+	}
+}
+
+func TestParseServersNormalizesCatalogTextAndRejectsInvalidScopes(t *testing.T) {
+	raw := rawServer("\x1c US1.example.com \x1d", 15, 1, 1, constants.GroupStandardID)
+	raw.Station = "fe80::1%bad/zone"
+	if parsed := parseServers([]models.RawServer{raw}, nil, nil, false, true); len(parsed) != 0 {
+		t.Fatal("accepted invalid station scope")
+	}
+	if parsed := parseServers([]models.RawServer{raw}, nil, nil, false, false); len(parsed) != 1 || parsed[0].Hostname != "us1.example.com" {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+	raw.Hostname = "\u0130.example.com"
+	if parsed := parseServers([]models.RawServer{raw}, nil, nil, false, false); len(parsed) != 0 {
+		t.Fatal("accepted invalid hostname")
+	}
+}
+
+func TestLowerNameContextualSigma(t *testing.T) {
+	for input, want := range map[string]string{
+		"Σ":    "σ",
+		"ΑΣ":   "ας",
+		"ΑΣΣ":  "ασς",
+		"ÁΣ́": "áς́",
+		"AΣ’B": "aσ’b",
+		"AΣ.B": "aσ.b",
+		"AΣ!B": "aς!b",
+		"A-Σ":  "a-σ",
+		"İΣ":   "i̇ς",
+		"ⅠΣ":   "ⅰς",
+		"ʰΣ":   "ʰσ",
+	} {
+		if got := lowerName(input); got != want {
+			t.Errorf("lowerName(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestParseServersUnknownRequiredGroup(t *testing.T) {
+	servers := []models.RawServer{rawServer("us1.example.com", 1, 0, 0, constants.GroupStandardID)}
+	if got := parseServers(servers, nil, []string{"unknown"}, false, false); len(got) != 0 {
+		t.Fatalf("unexpected matches: %d", len(got))
 	}
 }

@@ -19,6 +19,7 @@ def test_user_preferences_accept_valid_values(preferences: UserPreferences) -> N
     "preferences, message",
     [
         (UserPreferences(dns="invalid"), "DNS"),
+        (UserPreferences(dns="fe80::1%zone\nextra"), "DNS"),
         (UserPreferences(keepalive=-1), "keepalive"),
         (UserPreferences(keepalive=MAX_KEEPALIVE + 1), "keepalive"),
     ],
